@@ -52,6 +52,24 @@ export async function getTurnCount() {
   return r.json();
 }
 
+export async function getConnections() {
+  const r = await fetch(`${BASE}/connections/`);
+  const data = await r.json();
+  if (!r.ok) throw new Error(data.detail || 'Failed to load connections');
+  return data;
+}
+
+export async function connectProvider(provider, apiKey, baseUrl) {
+  const r = await fetch(`${BASE}/connections/`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ provider, api_key: apiKey, base_url: baseUrl || null }),
+  });
+  const data = await r.json();
+  if (!r.ok) throw new Error(data.detail || 'Connection failed');
+  return data;
+}
+
 export async function exportCampaign() {
   const r = await fetch(`${BASE}/chat/export`);
   if (!r.ok) throw new Error('Export failed');
@@ -67,14 +85,18 @@ export async function importCampaign(file) {
   return data;
 }
 
-export async function playTurn(query, { evaluate = false, reference = null, stream = false, onToken = null } = {}) {
+export async function playTurn(query, { evaluate = false, reference = null, stream = false, onToken = null, model = null } = {}) {
   if (stream) {
     const r = await fetch(`${BASE}/chat/`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ query, evaluate, reference, stream: true }),
+      body: JSON.stringify({ query, evaluate, reference, stream: true, model: model || undefined }),
     });
-    if (!r.ok) throw new Error('The DM is silent...');
+    if (!r.ok) {
+      let detail = 'The DM is silent...';
+      try { detail = (await r.json()).detail || detail; } catch {}
+      throw new Error(detail);
+    }
     const reader = r.body.getReader();
     const decoder = new TextDecoder();
     let buf = '';
@@ -111,7 +133,7 @@ export async function playTurn(query, { evaluate = false, reference = null, stre
   const r = await fetch(`${BASE}/chat/`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ query, evaluate, reference }),
+    body: JSON.stringify({ query, evaluate, reference, model: model || undefined }),
   });
   const data = await r.json();
   if (!r.ok) throw new Error(data.detail || 'The DM is silent...');

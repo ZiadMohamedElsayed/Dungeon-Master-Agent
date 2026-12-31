@@ -521,6 +521,72 @@ textarea:focus {
   text-transform: uppercase;
 }
 
+/* ── MODEL CONNECTION ────────────────────────────────── */
+.model-bar { display: flex; gap: 8px; margin-top: 10px; align-items: center; }
+.model-bar select, .modal-card select, .modal-card input {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  color: var(--text-main);
+  font-family: 'Cinzel', serif;
+  font-size: 11px;
+  padding: 7px 10px;
+  outline: none;
+}
+.model-bar select { flex: 1; min-width: 0; }
+.model-bar select:focus, .modal-card select:focus, .modal-card input:focus { border-color: var(--ember); }
+.model-connect {
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  color: var(--gold-dim);
+  font-family: 'Cinzel', serif;
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  padding: 7px 12px;
+  cursor: pointer;
+}
+.model-connect:hover { border-color: var(--ember); color: var(--ember-bright); }
+
+.modal-backdrop {
+  position: fixed; inset: 0;
+  background: rgba(0, 0, 0, 0.72);
+  display: flex; align-items: center; justify-content: center;
+  z-index: 990;
+  padding: 20px;
+}
+.modal-backdrop[hidden] { display: none; }
+.modal-card {
+  width: min(420px, 100%);
+  background: var(--bg-panel);
+  border: 1px solid var(--border-glow);
+  border-radius: 6px;
+  padding: 22px;
+  display: flex; flex-direction: column; gap: 14px;
+  box-shadow: 0 10px 50px rgba(0, 0, 0, 0.6);
+}
+.modal-card h2 {
+  font-family: 'Cinzel', serif;
+  font-size: 16px;
+  letter-spacing: 0.08em;
+  color: var(--gold);
+  font-weight: 600;
+}
+.modal-card label {
+  display: flex; flex-direction: column; gap: 6px;
+  font-family: 'Cinzel', serif;
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  color: var(--text-dim);
+  text-transform: uppercase;
+}
+.modal-card label[hidden] { display: none; }
+.modal-card input, .modal-card select { width: 100%; font-family: 'IM Fell English', Georgia, serif; font-size: 14px; }
+.modal-error { color: #e05050; font-size: 12px; min-height: 16px; }
+.modal-actions { display: flex; gap: 10px; justify-content: flex-end; }
+.modal-actions .btn { width: auto; padding: 8px 16px; }
+.modal-actions .btn.primary { border-color: var(--ember); color: var(--ember-bright); }
+
 /* ── TOAST ───────────────────────────────────────────── */
 .toast {
   position: fixed;
