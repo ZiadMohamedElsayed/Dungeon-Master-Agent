@@ -1,14 +1,24 @@
-from langchain_google_genai import ChatGoogleGenerativeAI
-try:
-    from langchain.prompts import ChatPromptTemplate
-    from langchain.schema.output_parser import StrOutputParser
-    from langchain.schema.runnable import RunnableParallel, RunnableLambda, RunnablePassthrough
-    from langchain.schema import Document
-except ImportError:  # langchain >= 1.x moved to langchain_core
-    from langchain_core.prompts import ChatPromptTemplate
-    from langchain_core.output_parsers import StrOutputParser
-    from langchain_core.runnables import RunnableParallel, RunnableLambda, RunnablePassthrough
-    from langchain_core.documents import Document
+import re
+from typing import Annotated, TypedDict
+
+from langchain_core.messages import (
+    AIMessage,
+    AIMessageChunk,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
+from langchain_core.runnables import (
+    RunnableConfig,
+    RunnableParallel,
+    RunnableLambda,
+    RunnablePassthrough,
+)
+from langchain_core.documents import Document
+from langgraph.config import get_stream_writer
+from langgraph.graph import END, START, StateGraph, add_messages
+from langgraph.prebuilt import ToolNode, tools_condition
 from app.core.vectorstore import (
     get_lore_retriever,
     get_campaign_retriever,
@@ -21,13 +31,10 @@ from app.core.tracing import traceable, current_run_id, post_feedback_background
 from app.services.reranker import rerank
 from app.services.dice import roll_dice
 from app.services.evaluator import _JUDGE_CACHE as _JUDGE_CACHE_STORE
+from app.services.llm import InvalidModelError, connection_version, get_chat_model, resolve_model
 from app.core.config import settings
 from collections import OrderedDict
 from datetime import datetime, timezone
-
-llm = ChatGoogleGenerativeAI(model=settings.llm_model,
-                             google_api_key=settings.gemini_api_key)
-llm_with_tools = llm.bind_tools([roll_dice])
 
 DICE_INSTRUCTIONS = """Dice (mandatory): whenever the player attempts an attack, skill check, saving throw, or any action with a chance-based outcome, you MUST call the `roll_dice` tool BEFORE narrating the outcome — never decide success/failure yourself. Pick the fitting notation (attacks/ability checks: '1d20'; weapon damage: e.g. '1d8+2'; pick locks/sneak: '1d20+modifier'). Narrate the outcome strictly from the real rolled total: high roll = success, low roll = failure or complication. State the roll naturally in character (e.g. 'The blade bites deep — a clean strike!'). Never reveal tool-call mechanics in character."""
 
@@ -53,10 +60,14 @@ Your responsibilities:
 
 Respond only as the Dungeon Master.""".replace("{DICE_INSTRUCTIONS}", DICE_INSTRUCTIONS)
 
-prompt = ChatPromptTemplate.from_messages([
-    ("system", SYSTEM_PROMPT),
-    ("human", "{lore_context}\n\n{campaign_context}\n\n{recent_context}\n\nPlayer action: {query}\n\n(Reminder: if this action could succeed or fail — attack, check, save, sneak, persuade — call the roll_dice tool FIRST and narrate strictly from the real result. Never narrate an outcome before rolling.)")
-])
+HUMAN_TEMPLATE = "{lore_context}\n\n{campaign_context}\n\n{recent_context}\n\nPlayer action: {query}\n\n(Reminder: if this action could succeed or fail — attack, check, save, sneak, persuade — call the roll_dice tool FIRST and narrate strictly from the real result. Never narrate an outcome before rolling.)"
+
+
+def _human_content(formatted: dict) -> str:
+    return HUMAN_TEMPLATE.format(**{
+        k: formatted.get(k, "")
+        for k in ("lore_context", "campaign_context", "recent_context", "query")
+    })
 
 def _format_docs(docs: list, header: str) -> str:
     if not docs:
@@ -211,13 +222,6 @@ def _format_all(query: str, lore_docs: list, campaign_docs: list) -> dict:
     }
 
 
-def _rerank_and_format(inputs: dict) -> dict:
-    query = inputs["query"]
-    lore_docs = rerank(inputs["lore_raw"], query)
-    campaign_docs = rerank(inputs["campaign_raw"], query)
-    return _format_all(query, lore_docs, campaign_docs)
-
-
 def cache_stats() -> dict:
     """Cache/epoch introspection for GET /chat/cache/stats."""
     return {
@@ -230,18 +234,96 @@ def cache_stats() -> dict:
         },
     }
 
-dm_chain = (
-    retrieval_step
-    | RunnableLambda(_rerank_and_format)
-    | RunnablePassthrough.assign(answer=(
-        prompt | llm | StrOutputParser()
-    ))
-)
+class DMState(TypedDict, total=False):
+    query: str
+    messages: Annotated[list[BaseMessage], add_messages]
+    lore_docs: list
+    campaign_docs: list
+    recent_turns: list
+    sources: dict
 
-_TOOLS_BY_NAME = {"roll_dice": roll_dice}
+
+_BOUND_MODELS: dict[str, object] = {}
+_BOUND_MODEL_VERSION = -1
+
+
+def _get_bound_model(model: str):
+    """Return the cached tool-bound chat model for the current connection state."""
+    global _BOUND_MODEL_VERSION
+    version = connection_version()
+    if version != _BOUND_MODEL_VERSION:
+        _BOUND_MODELS.clear()
+        _BOUND_MODEL_VERSION = version
+    bound = _BOUND_MODELS.get(model)
+    if bound is None:
+        bound = get_chat_model(model, streaming=True).bind_tools([roll_dice])
+        _BOUND_MODELS[model] = bound
+    return bound
+
+
+def _sources_for(lore_docs: list, campaign_docs: list) -> dict:
+    return {
+        "lore": [
+            {"source": d.metadata.get("source"), "snippet": d.page_content[:200]}
+            for d in lore_docs
+        ],
+        "campaign": [
+            {"source": d.metadata.get("source"), "snippet": d.page_content[:200]}
+            for d in campaign_docs
+        ],
+    }
+
+
+async def _retrieve_node(state: DMState) -> dict:
+    query = state["query"]
+    lore_docs, campaign_docs = await _cached_retrieval(query)
+    formatted = _format_all(query, lore_docs, campaign_docs)
+    lore_docs = formatted["lore_docs"]
+    campaign_docs = formatted["campaign_docs"]
+    recent_turns = formatted.get("recent_turns", [])
+    sources = _sources_for(lore_docs, campaign_docs)
+    writer = get_stream_writer()
+    writer({"type": "sources", "sources": sources, "recent_turns": recent_turns})
+    return {
+        "lore_docs": lore_docs,
+        "campaign_docs": campaign_docs,
+        "recent_turns": recent_turns,
+        "sources": sources,
+        "messages": [
+            SystemMessage(content=SYSTEM_PROMPT),
+            HumanMessage(content=_human_content(formatted)),
+        ],
+    }
+
+
+async def _model_node(state: DMState, config: RunnableConfig) -> dict:
+    configurable = (config or {}).get("configurable") or {}
+    model_id = configurable.get("model")
+    if not model_id:
+        raise InvalidModelError("No model selected.")
+    response = await _get_bound_model(model_id).ainvoke(state["messages"])
+    return {"messages": [response]}
+
+
+def _build_dm_graph():
+    builder = StateGraph(DMState)
+    builder.add_node("retrieve", _retrieve_node)
+    builder.add_node("model", _model_node)
+    builder.add_node("tools", ToolNode([roll_dice]))
+    builder.add_edge(START, "retrieve")
+    builder.add_edge("retrieve", "model")
+    builder.add_conditional_edges("model", tools_condition, {"tools": "tools", END: END})
+    builder.add_edge("tools", "model")
+    return builder.compile()
+
+
+_dm_graph = _build_dm_graph()
+
 
 def _text_of(content) -> str:
     """Extract plain text from an LLM response content (str or list of blocks)."""
+    if not content:
+        return ""
     if isinstance(content, str):
         return content
     if isinstance(content, list):
@@ -258,53 +340,37 @@ def _text_of(content) -> str:
     return str(content)
 
 
-async def _generate_with_tools(formatted: dict, max_iters: int = 3) -> str:
-    """Run the DM LLM with tool calls (dice). Loops until no more tool calls."""
-    try:
-        from langchain_core.messages import ToolMessage
-    except ImportError:
-        from langchain.schema import ToolMessage  # type: ignore
-    messages = prompt.format_messages(**{k: formatted[k] for k in ("lore_context", "campaign_context", "recent_context", "query") if k in formatted})
-    for _ in range(max_iters + 1):
-        response = await llm_with_tools.ainvoke(messages)
-        tool_calls = getattr(response, "tool_calls", None) or []
-        if not tool_calls:
-            return _text_of(getattr(response, "content", ""))
-        import logging
-        logging.getLogger("uvicorn.error").info(
-            "DM tool calls: %s", [(c.get("name"), c.get("args")) for c in tool_calls]
-        )
-        messages.append(response)
-        for call in tool_calls:
-            name = call.get("name", "")
-            args = call.get("args", {}) or {}
-            call_id = call.get("id", "")
-            fn = _TOOLS_BY_NAME.get(name)
-            if fn is None:
-                messages.append(ToolMessage(content=f"Unknown tool '{name}'.", tool_call_id=call_id))
-                continue
-            try:
-                result = fn.invoke(args) if hasattr(fn, "invoke") else fn(**args)
-            except Exception as e:
-                result = f"Tool error: {e}"
-            messages.append(ToolMessage(content=str(result), tool_call_id=call_id))
-    # fallback: final plain answer if tools kept looping
-    final = await llm.ainvoke(messages)
-    return _text_of(getattr(final, "content", ""))
+def _dice_event(message: ToolMessage) -> dict:
+    result = _text_of(getattr(message, "content", ""))
+    match = re.match(r"^Rolled ([^:]+):", result)
+    return {
+        "type": "dice",
+        "notation": match.group(1).strip() if match else "",
+        "result": result,
+    }
 
-async def play_turn(query: str, evaluate: bool = False, reference: str | None = None) -> dict:
+
+async def play_turn(
+    query: str,
+    evaluate: bool = False,
+    reference: str | None = None,
+    model: str | None = None,
+) -> dict:
+    resolved_model = await resolve_model(model)
     turn_number = _get_turn_count()
     ctx: dict = {}
 
     @traceable(name="dm_turn")
     async def _run(query: str, turn_number: int, evaluate: bool, reference: str | None, ctx: dict) -> dict:
-        lore_docs, campaign_docs = await _cached_retrieval(query)
-        formatted = _format_all(query, lore_docs, campaign_docs)
-        answer = await _generate_with_tools(formatted)
-
-        lore_docs = formatted["lore_docs"]
-        campaign_docs = formatted["campaign_docs"]
-        recent_turns = formatted.get("recent_turns", [])
+        result = await _dm_graph.ainvoke(
+            {"query": query},
+            config={"configurable": {"model": resolved_model}},
+        )
+        messages = result.get("messages") or []
+        answer = _text_of(getattr(messages[-1], "content", "")) if messages else ""
+        lore_docs = result.get("lore_docs") or []
+        campaign_docs = result.get("campaign_docs") or []
+        recent_turns = result.get("recent_turns") or []
 
         _save_turn_to_campaign(query, answer, turn_number)
 
@@ -312,16 +378,7 @@ async def play_turn(query: str, evaluate: bool = False, reference: str | None = 
             "turn": turn_number,
             "answer": answer,
             "recent_turns": [t.get("turn") for t in recent_turns if isinstance(t, dict)],
-            "sources": {
-                "lore": [
-                    {"source": d.metadata.get("source"), "snippet": d.page_content[:200]}
-                    for d in lore_docs
-                ],
-                "campaign": [
-                    {"source": d.metadata.get("source"), "snippet": d.page_content[:200]}
-                    for d in campaign_docs
-                ],
-            },
+            "sources": _sources_for(lore_docs, campaign_docs),
         }
 
         if evaluate:
@@ -329,10 +386,10 @@ async def play_turn(query: str, evaluate: bool = False, reference: str | None = 
                 from app.services.evaluator import evaluate_with_reference, evaluate_without_reference
                 if reference:
                     response["evaluation"] = await evaluate_with_reference(
-                        query, answer, lore_docs, campaign_docs, reference)
+                        query, answer, lore_docs, campaign_docs, reference, model=resolved_model)
                 else:
                     response["evaluation"] = await evaluate_without_reference(
-                        query, answer, lore_docs, campaign_docs)
+                        query, answer, lore_docs, campaign_docs, model=resolved_model)
             except Exception as e:
                 response["evaluation"] = {"error": f"evaluation unavailable: {e}"}
 
@@ -348,71 +405,48 @@ async def play_turn(query: str, evaluate: bool = False, reference: str | None = 
     return response
 
 
-async def stream_turn(query: str):
+async def stream_turn(query: str, model: str | None = None):
     """Yield SSE dicts: sources, dice?, token*, done|error (with save on done)."""
 
     @traceable(name="dm_turn")
     async def _stream(query: str):
         try:
-            from langchain_core.messages import ToolMessage
-        except ImportError:
-            from langchain.schema import ToolMessage  # type: ignore
-        try:
-            lore_docs, campaign_docs = await _cached_retrieval(query)
-            formatted = _format_all(query, lore_docs, campaign_docs)
-            lore_docs = formatted["lore_docs"]
-            campaign_docs = formatted["campaign_docs"]
-            recent_turns = formatted.get("recent_turns", [])
-            sources = {
-                "lore": [{"source": d.metadata.get("source"), "snippet": d.page_content[:200]} for d in lore_docs],
-                "campaign": [{"source": d.metadata.get("source"), "snippet": d.page_content[:200]} for d in campaign_docs],
-            }
-            yield {"type": "sources", "sources": sources}
-            # Probe: does this turn need dice? If not, the probe response already
-            # holds the full narration — emit it as token chunks (a post-answer
-            # continuation stream would come back empty). If tools were called,
-            # resolve them, then genuinely stream the concluding narration.
-            messages = prompt.format_messages(**{k: formatted[k] for k in ("lore_context", "campaign_context", "recent_context", "query") if k in formatted})
-            first = await llm_with_tools.ainvoke(messages)
-            first_calls = getattr(first, "tool_calls", None) or []
-            full: list[str] = []
-            if not first_calls:
-                answer = _text_of(getattr(first, "content", ""))
-                for i in range(0, len(answer), 60):
-                    piece = answer[i:i + 60]
-                    full.append(piece)
-                    yield {"type": "token", "token": piece}
-            else:
-                messages.append(first)
-                final_text = ""
-                for _ in range(4):
-                    response = await llm_with_tools.ainvoke(messages)
-                    tool_calls = getattr(response, "tool_calls", None) or []
-                    if not tool_calls:
-                        final_text = _text_of(getattr(response, "content", ""))
-                        break
-                    messages.append(response)
-                    for call in tool_calls:
-                        name = call.get("name", "")
-                        args = call.get("args", {}) or {}
-                        call_id = call.get("id", "")
-                        fn = _TOOLS_BY_NAME.get(name)
-                        result = None
-                        if fn is None:
-                            result = f"Unknown tool '{name}'."
-                        else:
-                            try:
-                                result = fn.invoke(args) if hasattr(fn, "invoke") else fn(**args)
-                            except Exception as e:
-                                result = f"Tool error: {e}"
-                        messages.append(ToolMessage(content=str(result), tool_call_id=call_id))
-                        if name == "roll_dice":
-                            yield {"type": "dice", "notation": (args or {}).get("notation", ""), "result": str(result)}
-                for i in range(0, len(final_text), 60):
-                    piece = final_text[i:i + 60]
-                    full.append(piece)
-                    yield {"type": "token", "token": piece}
-            answer = "".join(full)
+            resolved_model = await resolve_model(model)
+            sources: dict = {}
+            recent_turns: list = []
+            answer_parts: list[str] = []
+            streamed_ids: set[str] = set()
+            async for mode, data in _dm_graph.astream(
+                {"query": query},
+                config={"configurable": {"model": resolved_model}},
+                stream_mode=["custom", "messages"],
+            ):
+                if mode == "custom":
+                    if isinstance(data, dict) and data.get("type") == "sources":
+                        sources = data.get("sources") or {}
+                        recent_turns = data.get("recent_turns") or []
+                        yield {"type": "sources", "sources": sources}
+                    continue
+
+                message, metadata = data
+                if isinstance(message, ToolMessage):
+                    if getattr(message, "name", "") == "roll_dice":
+                        yield _dice_event(message)
+                    continue
+                if (metadata or {}).get("langgraph_node") != "model":
+                    continue
+                msg_id = getattr(message, "id", None)
+                if isinstance(message, AIMessageChunk):
+                    if msg_id:
+                        streamed_ids.add(msg_id)
+                elif isinstance(message, AIMessage) and msg_id in streamed_ids:
+                    continue
+                text = _text_of(getattr(message, "content", ""))
+                if text:
+                    answer_parts.append(text)
+                    yield {"type": "token", "token": text}
+
+            answer = "".join(answer_parts)
             if not answer:
                 yield {"type": "error", "message": "The DM received an empty response. Try again."}
                 return
