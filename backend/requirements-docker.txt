@@ -9,6 +9,9 @@ langchain-classic==1.0.7
 langchain-chroma==1.1.0
 langchain-huggingface==1.2.2
 langchain-google-genai==4.2.4
+langchain-litellm==0.6.6
+litellm==1.116.0
+cryptography==48.0.0
 langchain-text-splitters==1.1.2
 chromadb==1.5.9
 sentence-transformers==5.5.1
