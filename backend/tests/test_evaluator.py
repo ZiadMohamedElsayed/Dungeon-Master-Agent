@@ -4,24 +4,35 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from langchain_core.documents import Document
+from langchain_core.messages import AIMessage
+from langchain_core.runnables import Runnable
 
 from app.services import evaluator as ev
 
 
-class FakeMsg:
-    def __init__(self, text):
-        self.content = text
-
-
-class FakeJudgeLLM:
+class FakeJudgeModel(Runnable):
     def __init__(self, reply="4"):
         self.reply = reply
         self.calls = 0
 
-    async def ainvoke(self, prompt):
+    def _reply(self, prompt_value):
         self.calls += 1
-        assert "Reply with ONLY the integer score" in prompt
-        return FakeMsg(self.reply)
+        messages = prompt_value.to_messages() if hasattr(prompt_value, "to_messages") else prompt_value
+        assert "Reply with ONLY the integer score" in messages[0].content
+        return AIMessage(content=self.reply)
+
+    def invoke(self, input, config=None, **kwargs):
+        return self._reply(input)
+
+    async def ainvoke(self, input, config=None, **kwargs):
+        return self._reply(input)
+
+
+def _patched_judge(llm):
+    return (
+        patch.object(ev, "resolve_model", new=AsyncMock(return_value="gemini/test")),
+        patch.object(ev, "get_chat_model", return_value=llm),
+    )
 
 
 @pytest.fixture
@@ -45,8 +56,9 @@ def test_cache_key_stable_and_sensitive(docs):
 
 @pytest.mark.asyncio
 async def test_second_identical_eval_makes_zero_calls(docs):
-    llm = FakeJudgeLLM()
-    with patch.object(ev, "_judge_llm", return_value=llm):
+    llm = FakeJudgeModel()
+    p1, p2 = _patched_judge(llm)
+    with p1, p2:
         ev._JUDGE_CACHE.clear()
         r1 = await ev.evaluate_without_reference("q?", "a!", docs, [])
         assert llm.calls == 3
@@ -61,7 +73,9 @@ async def test_second_identical_eval_makes_zero_calls(docs):
 
 @pytest.mark.asyncio
 async def test_reference_adds_two_metrics(docs):
-    with patch.object(ev, "_judge_llm", return_value=FakeJudgeLLM("5")):
+    llm = FakeJudgeModel("5")
+    p1, p2 = _patched_judge(llm)
+    with p1, p2:
         ev._JUDGE_CACHE.clear()
         res = await ev.evaluate_with_reference("q", "a", docs, [], "ref")
     assert set(res) == {
@@ -76,7 +90,8 @@ async def test_reference_adds_two_metrics(docs):
 
 @pytest.mark.asyncio
 async def test_total_failure_raises(docs):
-    with patch.object(ev, "_judge_llm", return_value=FakeJudgeLLM("garbage no score")):
+    p1, p2 = _patched_judge(FakeJudgeModel("garbage no score"))
+    with p1, p2:
         ev._JUDGE_CACHE.clear()
         with pytest.raises(RuntimeError):
             await ev.evaluate_without_reference("q", "a", docs, [])

@@ -2,8 +2,8 @@
 
 LangChain auto-traces every runnable/LLM call once the standard
 LANGSMITH_* env vars are present — no call-site changes needed.
-This module copies the pydantic settings into os.environ at startup
-so a single backend/.env controls everything.
+The API key stays in the environment; this module only enables tracing
+and syncs the non-secret project/endpoint config at startup.
 
 It also hosts the turn-level helpers: `traceable` (real one when the
 SDK is installed, identity fallback otherwise), `current_run_id()`,
@@ -35,10 +35,9 @@ def configure_tracing() -> bool:
     not be able to crash server boot.
     """
     try:
-        if not settings.langsmith_tracing or not settings.langsmith_api_key:
+        if not settings.langsmith_tracing or not os.getenv("LANGSMITH_API_KEY"):
             return False
         os.environ["LANGSMITH_TRACING"] = "true"
-        os.environ["LANGSMITH_API_KEY"] = settings.langsmith_api_key
         os.environ["LANGSMITH_PROJECT"] = settings.langsmith_project
         os.environ["LANGSMITH_ENDPOINT"] = settings.langsmith_endpoint
         return True
@@ -50,7 +49,7 @@ def _enabled() -> bool:
     return (
         _LANGSMITH_AVAILABLE
         and settings.langsmith_tracing
-        and bool(settings.langsmith_api_key)
+        and bool(os.getenv("LANGSMITH_API_KEY"))
     )
 
 
@@ -95,7 +94,7 @@ def post_feedback_background(run_id: str | None, scores: dict | None) -> None:
     def _post() -> None:
         try:
             client = _LSClient(
-                api_key=settings.langsmith_api_key,
+                api_key=os.getenv("LANGSMITH_API_KEY", ""),
                 api_url=settings.langsmith_endpoint,
             )
             time.sleep(5)  # let the run batch flush so feedback has a parent

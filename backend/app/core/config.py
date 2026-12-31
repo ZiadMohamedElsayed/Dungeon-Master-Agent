@@ -1,11 +1,13 @@
+from dotenv import load_dotenv
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+load_dotenv()
 
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
-    gemini_api_key: str = Field(default="", alias="GEMINI_API_KEY")
     lore_db_persist_dir: str = Field(default="./dp/world_lore", alias="LORE_DB_PERSIST_DIR")
     campaign_db_persist_dir: str = Field(default="./dp/campaign_history", alias="CAMPAIGN_DB_PERSIST_DIR")
     # Backwards-compat: old var names still accepted if set
@@ -25,7 +27,6 @@ class Settings(BaseSettings):
     eval_cache_size: int = Field(default=128, alias="EVAL_CACHE_SIZE")
     retrieval_cache_size: int = Field(default=100, alias="RETRIEVAL_CACHE_SIZE")
     langsmith_tracing: bool = Field(default=False, alias="LANGSMITH_TRACING")
-    langsmith_api_key: str = Field(default="", alias="LANGSMITH_API_KEY")
     langsmith_project: str = Field(default="dungeon-master-agent", alias="LANGSMITH_PROJECT")
     langsmith_endpoint: str = Field(default="https://api.smith.langchain.com", alias="LANGSMITH_ENDPOINT")
 

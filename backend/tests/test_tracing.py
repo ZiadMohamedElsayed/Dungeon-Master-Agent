@@ -12,7 +12,6 @@ def test_configure_disabled_without_key(monkeypatch):
     from app.core.config import settings
 
     monkeypatch.setattr(settings, "langsmith_tracing", False)
-    monkeypatch.setattr(settings, "langsmith_api_key", "")
     assert tr.configure_tracing() is False
     assert "LANGSMITH_API_KEY" not in os.environ
 
@@ -21,7 +20,7 @@ def test_configure_enabled_sets_env(monkeypatch):
     from app.core.config import settings
 
     monkeypatch.setattr(settings, "langsmith_tracing", True)
-    monkeypatch.setattr(settings, "langsmith_api_key", "fake-key")
+    monkeypatch.setenv("LANGSMITH_API_KEY", "fake-key")
     monkeypatch.setattr(settings, "langsmith_project", "proj")
     assert tr.configure_tracing() is True
     assert os.environ["LANGSMITH_API_KEY"] == "fake-key"

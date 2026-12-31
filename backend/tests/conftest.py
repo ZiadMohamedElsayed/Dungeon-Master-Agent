@@ -26,4 +26,4 @@ def _no_tracking(monkeypatch):
     from app.core.config import settings
 
     monkeypatch.setattr(settings, "langsmith_tracing", False)
-    monkeypatch.setattr(settings, "langsmith_api_key", "")
+    monkeypatch.delenv("LANGSMITH_API_KEY", raising=False)

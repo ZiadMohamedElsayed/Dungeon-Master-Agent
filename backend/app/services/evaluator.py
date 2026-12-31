@@ -15,9 +15,13 @@ import json
 import re
 from collections import OrderedDict
 
-from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_core.output_parsers import StrOutputParser
+from langchain_core.prompts import ChatPromptTemplate
 
 from app.core.config import settings
+from app.services.llm import get_chat_model, resolve_model
+
+_JUDGE_PROMPT = ChatPromptTemplate.from_messages([("human", "{prompt}")])
 
 try:
     from langsmith import traceable
@@ -126,26 +130,23 @@ def _parse_score(text: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
-def _judge_llm() -> ChatGoogleGenerativeAI:
-    return ChatGoogleGenerativeAI(
-        model=settings.llm_model,
-        google_api_key=settings.gemini_api_key,
-    )
+def _build_judge_chain(model: str):
+    return _JUDGE_PROMPT | get_chat_model(model, temperature=0) | StrOutputParser()
 
 
 async def _score_metric(
-    llm: ChatGoogleGenerativeAI,
+    judge_chain,
     metric: str,
     query: str,
     answer: str,
     contexts: str,
     reference: str | None,
 ) -> tuple[str, int | None]:
+    prompt_text = _judge_prompt(metric, query, answer, contexts, reference)
     for attempt in range(2):
         try:
-            raw = await llm.ainvoke(_judge_prompt(metric, query, answer, contexts, reference))
-            content = raw.content if isinstance(raw.content, str) else str(raw.content)
-            return metric, _parse_score(content)
+            reply = await judge_chain.ainvoke({"prompt": prompt_text})
+            return metric, _parse_score(str(reply))
         except Exception as e:
             retryable = "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e)
             if retryable and attempt == 0:
@@ -162,9 +163,11 @@ async def evaluate_turn(
     lore_docs: list,
     campaign_docs: list,
     reference: str | None = None,
+    model: str | None = None,
 ) -> dict:
     """Score one turn on the base rubrics (+ reference metrics if given)."""
-    llm = _judge_llm()
+    resolved_model = await resolve_model(model)
+    judge_chain = _build_judge_chain(resolved_model)
     contexts = _build_contexts(lore_docs, campaign_docs)
     metrics = BASE_METRICS + (REFERENCE_METRICS if reference else [])
     key = _judge_cache_key(query, answer, contexts, reference, metrics)
@@ -172,7 +175,7 @@ async def evaluate_turn(
         _JUDGE_CACHE.move_to_end(key)
         return dict(_JUDGE_CACHE[key])
     results = await asyncio.gather(*[
-        _score_metric(llm, m, query, answer, contexts, reference) for m in metrics
+        _score_metric(judge_chain, m, query, answer, contexts, reference) for m in metrics
     ])
     scores = dict(results)
     if all(v is None for v in scores.values()):
@@ -184,12 +187,14 @@ async def evaluate_turn(
 
 
 async def evaluate_without_reference(
-    query: str, answer: str, lore_docs: list, campaign_docs: list
+    query: str, answer: str, lore_docs: list, campaign_docs: list,
+    model: str | None = None,
 ) -> dict:
-    return await evaluate_turn(query, answer, lore_docs, campaign_docs)
+    return await evaluate_turn(query, answer, lore_docs, campaign_docs, model=model)
 
 
 async def evaluate_with_reference(
-    query: str, answer: str, lore_docs: list, campaign_docs: list, reference: str
+    query: str, answer: str, lore_docs: list, campaign_docs: list, reference: str,
+    model: str | None = None,
 ) -> dict:
-    return await evaluate_turn(query, answer, lore_docs, campaign_docs, reference)
+    return await evaluate_turn(query, answer, lore_docs, campaign_docs, reference, model=model)

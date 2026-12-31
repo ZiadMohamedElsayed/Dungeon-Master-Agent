@@ -10,6 +10,7 @@ from app.services.rag_chain import (
     cache_stats,
 )
 from app.core.vectorstore import campaign_vectorstore, chunk_file, bump_collection_epoch
+from app.services.llm import InvalidModelError, LLMError, resolve_model
 import json
 
 router = APIRouter()
@@ -19,13 +20,19 @@ class ChatRequest(BaseModel):
     evaluate: bool = False
     reference: str | None = None
     stream: bool = False
+    model: str | None = Field(default=None, max_length=160)
 
 
 @router.post("/")
 async def chat(request: ChatRequest):
+    try:
+        model = await resolve_model(request.model)
+    except LLMError as e:
+        raise HTTPException(503 if not isinstance(e, InvalidModelError) else 400, str(e))
+
     if request.stream:
         async def gen():
-            async for event in stream_turn(request.query):
+            async for event in stream_turn(request.query, model=model):
                 yield f"data: {json.dumps(event)}\n\n"
         return StreamingResponse(gen(), media_type="text/event-stream")
     try:
@@ -33,6 +40,7 @@ async def chat(request: ChatRequest):
             query=request.query,
             evaluate=request.evaluate,
             reference=request.reference,
+            model=model,
         )
     except Exception as e:
         raise HTTPException(502, f"DM backend unavailable ({type(e).__name__}: {str(e)[:200]})")
