@@ -1,10 +1,10 @@
 import {
   checkHealth, playTurn, getConnections, connectProvider,
-  listGames, createGame, getGame, getGameMessages, startGame, joinGame,
+  listGames, createGame, getGame, getGameMessages, startGameStream, joinGame,
 } from './api.js';
 import {
   hideEmptyState, appendPlayerMessage, appendDMMessage, appendSystemMessage,
-  appendTyping, appendStreamingDM, renderTranscript, showEmptyState,
+  appendProgress, appendStreamingDM, renderTranscript, showEmptyState,
 } from './chat.js';
 import { setStatus, setTurnCount, refreshLoreList, initSidebar, showToast } from './sidebar.js';
 
@@ -321,15 +321,30 @@ async function onStartGame() {
     button.disabled = true;
     button.textContent = 'Starting...';
   }
+  hideEmptyState();
+  const progress = appendProgress('Preparing the adventure...');
+  let streaming = null;
   try {
-    await startGame(currentGame.id, playerName);
+    await startGameStream(currentGame.id, playerName, {
+      onStatus: evt => progress.setStatus(evt.stage, evt.label),
+      onToken: (tok, full) => {
+        if (!streaming) {
+          progress.remove();
+          streaming = appendStreamingDM();
+        }
+        streaming.update(full);
+      },
+    });
+    progress.remove();
     await refreshCurrentGame();
     await loadGames();
     showToast('⚔ The adventure begins!', 'success');
     textarea.focus();
   } catch (err) {
+    progress.remove();
     showToast(`✗ ${err.message}`, 'error');
-    renderGameChrome();
+    await refreshCurrentGame();
+    await loadGames();
   }
 }
 
@@ -462,7 +477,10 @@ function tryDice(query) {
   if (sides < 2 || sides > 1000) return null;
   const rolls = Array.from({ length: n }, () => 1 + Math.floor(Math.random() * sides));
   const total = rolls.reduce((a, b) => a + b, 0) + mod;
-  return `🎲 Rolled ${n}d${sides}${m[3] || ''}: [${rolls.join(', ')}]${m[3] || ''} = **${total}** — describe how you use this result...`;
+  return {
+    notation: `${n}d${sides}${m[3] || ''}`,
+    result: `Rolled ${n}d${sides}${m[3] || ''}: [${rolls.join(', ')}]${m[3] || ''} = ${total} — describe how you use this result...`,
+  };
 }
 
 // ── Send turn ─────────────────────────────────────────
@@ -485,7 +503,7 @@ async function sendTurn() {
   const dice = tryDice(query);
   if (dice) {
     appendPlayerMessage(query, playerIdentity().playerName);
-    appendDMMessage(dice, '', null);
+    appendDMMessage('', '', null, [dice]);
     return;
   }
 
@@ -497,7 +515,7 @@ async function sendTurn() {
   const { userId, playerName } = playerIdentity();
   appendPlayerMessage(query, playerName);
 
-  const typingEl = appendTyping();
+  const progress = appendProgress();
   sending = true;
   renderGameChrome();
   const useStream = streamToggle?.checked ?? false;
@@ -506,8 +524,7 @@ async function sendTurn() {
   try {
     let data;
     if (useStream) {
-      typingEl.remove();
-      const streaming = appendStreamingDM();
+      let streaming = null;
       data = await playTurn(query, {
         gameId: currentGame.id,
         stream: true,
@@ -515,9 +532,19 @@ async function sendTurn() {
         model,
         playerName,
         userId,
-        onToken: (tok, full) => streaming.update(full),
+        onStatus: evt => progress.setStatus(evt.stage, evt.label),
+        onDice: evt => progress.finishStep(`🎲 ${evt.result}`),
+        onToken: (tok, full) => {
+          if (!streaming) {
+            progress.remove();
+            streaming = appendStreamingDM();
+          }
+          streaming.update(full);
+        },
       });
-      streaming.finish(data.answer, data.turn, data.sources, data.dice);
+      progress.remove();
+      if (streaming) streaming.finish(data.answer, data.turn, data.sources, data.dice);
+      else appendDMMessage(data.answer, data.turn, data.sources, data.dice);
     } else {
       data = await playTurn(query, {
         gameId: currentGame.id,
@@ -526,7 +553,7 @@ async function sendTurn() {
         playerName,
         userId,
       });
-      typingEl.remove();
+      progress.remove();
       appendDMMessage(data.answer, data.turn, data.sources, data.dice);
     }
     setTurnCount(data.turn);
@@ -537,7 +564,7 @@ async function sendTurn() {
       showToast('☠ The game has ended', 'success');
     }
   } catch (err) {
-    typingEl.remove();
+    progress.remove();
     appendSystemMessage(`⚠ ${err.message}`, true);
     showToast(`✗ ${err.message}`, 'error');
     await refreshCurrentGame();

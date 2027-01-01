@@ -154,3 +154,78 @@ export function appendTyping() {
   scrollBottom();
   return el;
 }
+
+export function appendProgress(initialLabel = 'The Dungeon Master is weaving the tale...') {
+  const el = document.createElement('div');
+  el.className = 'progress-card';
+  el.innerHTML = `
+    <div class="progress-header">
+      <span class="progress-spinner"></span>
+      <span class="progress-title">Dungeon Master</span>
+      <span class="progress-elapsed">0s</span>
+    </div>
+    <div class="progress-steps"></div>
+  `;
+  const stepsEl = el.querySelector('.progress-steps');
+  const elapsedEl = el.querySelector('.progress-elapsed');
+  const startedAt = Date.now();
+  const timer = setInterval(() => {
+    const secs = Math.floor((Date.now() - startedAt) / 1000);
+    elapsedEl.textContent = secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m ${secs % 60}s`;
+  }, 1000);
+
+  let last = null;
+  let placeholder = true;
+
+  function addStep(stage, label, cls) {
+    const row = document.createElement('div');
+    row.className = `progress-step ${cls}`;
+    row.dataset.stage = stage || '';
+    row.innerHTML = '<span class="step-icon"></span><span class="step-label"></span>';
+    row.querySelector('.step-label').textContent = label;
+    stepsEl.appendChild(row);
+    return row;
+  }
+
+  function finishLast() {
+    if (!last) return;
+    last.classList.remove('active');
+    last.classList.add('done');
+  }
+
+  last = addStep('', initialLabel, 'active');
+  messagesEl.appendChild(el);
+  scrollBottom();
+
+  return {
+    setStatus(stage, label) {
+      if (!el.isConnected || !label) return;
+      if (last && last.classList.contains('active')) {
+        if (placeholder) {
+          placeholder = false;
+          last.dataset.stage = stage || '';
+          last.querySelector('.step-label').textContent = label;
+        } else if (stage && last.dataset.stage === stage) {
+          last.querySelector('.step-label').textContent = label;
+        } else {
+          finishLast();
+          last = addStep(stage, label, 'active');
+        }
+      } else {
+        last = addStep(stage, label, 'active');
+      }
+      scrollBottom();
+    },
+    finishStep(label) {
+      if (!el.isConnected || !last) return;
+      if (label) last.querySelector('.step-label').textContent = label;
+      placeholder = false;
+      finishLast();
+      scrollBottom();
+    },
+    remove() {
+      clearInterval(timer);
+      el.remove();
+    },
+  };
+}
