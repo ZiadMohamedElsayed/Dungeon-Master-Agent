@@ -55,8 +55,8 @@ embeddings = CachedEmbeddings(
 
 
 # Epoch per collection, bumped on every write. Retrieval cache keys include
-# the epoch, so uploads/deletes/clears (and turn auto-saves) invalidate it.
-_collection_epochs = {"lore": 0, "campaign": 0}
+# the epoch, so uploads/deletes/clears invalidate it.
+_collection_epochs = {"lore": 0}
 
 
 def collection_epoch(prefix: str) -> int:
@@ -71,12 +71,6 @@ lore_vectorstore = Chroma(
     collection_name="lore_docs",
     embedding_function=embeddings,
     persist_directory=settings.resolved_lore_dir(),
-)
-
-campaign_vectorstore = Chroma(
-    collection_name="campaign_docs",
-    embedding_function=embeddings,
-    persist_directory=settings.resolved_campaign_dir(),
 )
 
 splitter = RecursiveCharacterTextSplitter(
@@ -119,9 +113,3 @@ def get_lore_retriever(k: int = None):
     """Get a retriever for lore documents."""
     k = k or settings.top_k_retrieve
     return lore_vectorstore.as_retriever(search_kwargs={"k": k})
-
-
-def get_campaign_retriever(k: int = None):
-    """Get a retriever for campaign documents."""
-    k = k or settings.top_k_retrieve
-    return campaign_vectorstore.as_retriever(search_kwargs={"k": k})
