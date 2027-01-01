@@ -211,6 +211,33 @@ header::after {
   margin-left: 8px;
   flex-shrink: 0;
 }
+.lore-item .del {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  margin-left: 6px;
+  padding: 0;
+  flex-shrink: 0;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  color: var(--text-dim);
+  cursor: pointer;
+  transition: color 0.15s, border-color 0.15s, background 0.15s;
+}
+.lore-item .del:hover:not(:disabled) {
+  color: #e08a78;
+  border-color: rgba(139, 32, 32, 0.7);
+  background: rgba(139, 32, 32, 0.18);
+}
+.lore-item .del:focus-visible {
+  outline: 1px solid var(--ember);
+  outline-offset: 1px;
+}
+.lore-item .del:disabled { opacity: 0.4; cursor: default; }
+.lore-item .del svg { display: block; }
 
 /* campaign controls */
 .campaign-controls { margin-top: 14px; display: flex; flex-direction: column; gap: 6px; }

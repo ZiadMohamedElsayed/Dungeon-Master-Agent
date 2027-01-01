@@ -1,5 +1,12 @@
 import { uploadLore, deleteLore, getLoreList } from './api.js';
 
+function escapeHtml(s) {
+  return String(s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+const escapeAttr = escapeHtml;
+
 // ── Toast ─────────────────────────────────────────────
 let toastTimer;
 export function showToast(msg, type = '') {
@@ -31,18 +38,29 @@ export async function refreshLoreList() {
     const details = data.details || (data.documents || []).map(name => ({ name, chunks: '?' }));
     el.innerHTML = details.map(doc => `
       <div class="lore-item">
-        <span title="${doc.name}">📄 ${doc.name}</span>
+        <span title="${escapeAttr(doc.name)}">📄 ${escapeHtml(doc.name)}</span>
         <span class="chunks">${doc.chunks} chunks</span>
-        <button class="del" data-file="${doc.name}" title="Remove">✕</button>
+        <button type="button" class="del" data-file="${escapeAttr(doc.name)}"
+                title="Remove ${escapeAttr(doc.name)}" aria-label="Remove lore">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none"
+               stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 10v6M14 10v6"/>
+          </svg>
+        </button>
       </div>
     `).join('');
     el.querySelectorAll('.del').forEach(btn => {
       btn.addEventListener('click', async () => {
+        const file = btn.dataset.file;
+        btn.disabled = true;
         try {
-          await deleteLore(btn.dataset.file);
-          showToast(`✦ ${btn.dataset.file} removed`, 'success');
+          await deleteLore(file);
+          showToast(`✦ ${file} removed`, 'success');
           await refreshLoreList();
-        } catch (err) { showToast(`✗ ${err.message}`, 'error'); }
+        } catch (err) {
+          btn.disabled = false;
+          showToast(`✗ ${err.message}`, 'error');
+        }
       });
     });
   } catch {}
