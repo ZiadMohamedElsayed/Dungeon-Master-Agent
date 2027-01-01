@@ -248,13 +248,14 @@ def _sources_for(lore_docs: list, summary: dict | None, recent_turns: list) -> d
 async def _retrieve_node(state: DMState) -> dict:
     query = state["query"]
     game_id = state["game_id"]
+    writer = get_stream_writer()
+    writer({"type": "status", "stage": "retrieving_lore", "label": "Consulting the world lore..."})
     lore_docs = await _cached_retrieval(query)
     formatted = _format_all(game_id, query, lore_docs)
     summary = formatted["summary"]
     recent_turns = formatted["recent_turns"]
     campaign_docs = formatted["campaign_docs"]
     sources = _sources_for(lore_docs, summary, recent_turns)
-    writer = get_stream_writer()
     writer({"type": "sources", "sources": sources, "recent_turns": recent_turns})
     if state.get("opening"):
         human = OPENING_TEMPLATE.format(
@@ -284,8 +285,16 @@ async def _model_node(state: DMState, config: RunnableConfig) -> dict:
     model_id = configurable.get("model")
     if not model_id:
         raise InvalidModelError("No model selected.")
+    writer = get_stream_writer()
+    messages = state["messages"]
+    if state.get("opening"):
+        writer({"type": "status", "stage": "weaving_opening", "label": "Weaving the opening scene..."})
+    elif messages and isinstance(messages[-1], ToolMessage):
+        writer({"type": "status", "stage": "narrating_outcome", "label": "Narrating the outcome..."})
+    else:
+        writer({"type": "status", "stage": "thinking", "label": "The Dungeon Master is thinking..."})
     model_obj = _get_plain_model(model_id) if state.get("opening") else _get_bound_model(model_id)
-    response = await model_obj.ainvoke(state["messages"])
+    response = await model_obj.ainvoke(messages)
     return {"messages": [response]}
 
 
@@ -303,11 +312,26 @@ def _route_after_tools(state: DMState) -> str:
     return "model"
 
 
+_tool_executor = ToolNode([roll_dice, end_game])
+
+
+async def _tools_node(state: DMState, config: RunnableConfig) -> dict:
+    writer = get_stream_writer()
+    last = state["messages"][-1] if state.get("messages") else None
+    for call in getattr(last, "tool_calls", None) or []:
+        name = call.get("name") if isinstance(call, dict) else None
+        if name == "roll_dice":
+            writer({"type": "status", "stage": "rolling_dice", "label": "Rolling the dice..."})
+        elif name == "end_game":
+            writer({"type": "status", "stage": "ending_game", "label": "Bringing the adventure to a close..."})
+    return await _tool_executor.ainvoke(state, config)
+
+
 def _build_dm_graph():
     builder = StateGraph(DMState)
     builder.add_node("retrieve", _retrieve_node)
     builder.add_node("model", _model_node)
-    builder.add_node("tools", ToolNode([roll_dice, end_game]))
+    builder.add_node("tools", _tools_node)
     builder.add_edge(START, "retrieve")
     builder.add_edge("retrieve", "model")
     builder.add_conditional_edges("model", _route_after_model, {"tools": "tools", END: END})
@@ -418,20 +442,24 @@ async def maybe_summarize(game_id: str, model: str) -> dict | None:
         return None
 
 
+def _opening_payload(game: dict) -> dict:
+    title = game.get("title") or "New Adventure"
+    return {
+        "query": f"{title} — setting, locations, characters, and adventure hook",
+        "game_id": game["id"],
+        "opening": True,
+        "title": title,
+    }
+
+
 async def open_game(game_id: str, model: str | None = None) -> dict | None:
     """Generate and persist the opening DM narration for a newly started game."""
     game = game_store.get_game(game_id)
     if game is None:
         return None
     resolved_model = await resolve_model(model or game.get("model"))
-    title = game.get("title") or "New Adventure"
     result = await _dm_graph.ainvoke(
-        {
-            "query": f"{title} — setting, locations, characters, and adventure hook",
-            "game_id": game_id,
-            "opening": True,
-            "title": title,
-        },
+        _opening_payload(game),
         config={"configurable": {"model": resolved_model}},
     )
     messages = result.get("messages") or []
@@ -446,6 +474,70 @@ async def open_game(game_id: str, model: str | None = None) -> dict | None:
         dice=[],
         ended=False,
     )
+
+
+async def stream_open_game(game_id: str, model: str | None = None):
+    """Stream the opening scene as SSE-like events: status, sources, token, done|error."""
+    game = game_store.get_game(game_id)
+    if game is None:
+        yield {"type": "error", "message": "Game not found."}
+        return
+    try:
+        resolved_model = await resolve_model(model or game.get("model"))
+        sources: dict = {}
+        answer_parts: list[str] = []
+        streamed_ids: set[str] = set()
+        async for mode, data in _dm_graph.astream(
+            _opening_payload(game),
+            config={"configurable": {"model": resolved_model}},
+            stream_mode=["custom", "messages"],
+        ):
+            if mode == "custom":
+                if isinstance(data, dict):
+                    if data.get("type") == "sources":
+                        sources = data.get("sources") or {}
+                        yield {"type": "sources", "sources": sources}
+                    elif data.get("type") == "status":
+                        yield data
+                continue
+
+            message, metadata = data
+            if (metadata or {}).get("langgraph_node") != "model":
+                continue
+            msg_id = getattr(message, "id", None)
+            if isinstance(message, AIMessageChunk):
+                if msg_id:
+                    streamed_ids.add(msg_id)
+            elif isinstance(message, AIMessage) and msg_id in streamed_ids:
+                continue
+            text = _text_of(getattr(message, "content", ""))
+            if text:
+                answer_parts.append(text)
+                yield {"type": "token", "token": text}
+
+        answer = "".join(answer_parts)
+        if not answer.strip():
+            yield {"type": "error", "message": "The Dungeon Master had nothing to say."}
+            return
+        row = game_store.save_dm_message(
+            game_id,
+            answer,
+            0,
+            sources=sources,
+            dice=[],
+            ended=False,
+        )
+        yield {
+            "type": "done",
+            "turn": 0,
+            "answer": answer,
+            "sources": sources,
+            "dice": [],
+            "dm_seq": row["game_seq"],
+            "game_status": "active",
+        }
+    except Exception as e:
+        yield {"type": "error", "message": f"The Dungeon Master is silent ({type(e).__name__}: {str(e)[:200]})"}
 
 
 async def play_turn(
@@ -555,10 +647,13 @@ async def stream_turn(
                 stream_mode=["custom", "messages"],
             ):
                 if mode == "custom":
-                    if isinstance(data, dict) and data.get("type") == "sources":
-                        sources = data.get("sources") or {}
-                        recent_turns = data.get("recent_turns") or []
-                        yield {"type": "sources", "sources": sources}
+                    if isinstance(data, dict):
+                        if data.get("type") == "sources":
+                            sources = data.get("sources") or {}
+                            recent_turns = data.get("recent_turns") or []
+                            yield {"type": "sources", "sources": sources}
+                        elif data.get("type") == "status":
+                            yield data
                     continue
 
                 message, metadata = data

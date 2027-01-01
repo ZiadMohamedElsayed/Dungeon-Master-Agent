@@ -1,9 +1,12 @@
+import json
+
 from fastapi import APIRouter, HTTPException
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.services import games as game_store
 from app.services.llm import InvalidModelError, LLMError, resolve_model
-from app.services.rag_chain import open_game
+from app.services.rag_chain import open_game, stream_open_game
 
 router = APIRouter()
 
@@ -20,6 +23,7 @@ class JoinRequest(BaseModel):
 
 class StartRequest(BaseModel):
     started_by: str | None = Field(default=None, max_length=128)
+    stream: bool = False
 
 
 def _game_or_404(game_id: str) -> dict:
@@ -76,7 +80,17 @@ async def start_game(game_id: str, payload: StartRequest | None = None):
         raise HTTPException(404, str(e))
     except game_store.GameStateError as e:
         raise HTTPException(409, str(e))
-    if existing["status"] == "lobby" and game["status"] == "active":
+    transitioned = existing["status"] == "lobby" and game["status"] == "active"
+    if payload and payload.stream:
+        async def event_stream():
+            if transitioned:
+                async for event in stream_open_game(game_id, game.get("model")):
+                    yield f"data: {json.dumps(event)}\n\n"
+            else:
+                yield f"data: {json.dumps({'type': 'done', 'already_active': True, 'game_status': game['status']})}\n\n"
+
+        return StreamingResponse(event_stream(), media_type="text/event-stream")
+    if transitioned:
         try:
             await open_game(game_id, game.get("model"))
         except Exception:

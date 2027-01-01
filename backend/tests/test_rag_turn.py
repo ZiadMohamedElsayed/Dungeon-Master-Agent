@@ -202,6 +202,63 @@ async def test_end_game_tool_ends_turn_and_stream(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_stream_turn_forwards_progress_status_events(monkeypatch):
+    meta = {"langgraph_node": "model"}
+    statuses = [
+        {"type": "status", "stage": "retrieving_lore", "label": "Consulting the world lore..."},
+        {"type": "status", "stage": "thinking", "label": "The Dungeon Master is thinking..."},
+        {"type": "status", "stage": "rolling_dice", "label": "Rolling the dice..."},
+        {"type": "status", "stage": "narrating_outcome", "label": "Narrating the outcome..."},
+    ]
+    graph = FakeGraph(items=[
+        ("custom", statuses[0]),
+        ("custom", statuses[1]),
+        ("custom", statuses[2]),
+        ("custom", statuses[3]),
+        ("messages", (AIMessageChunk(content="A hit!", id="m1"), meta)),
+    ])
+    store = _patch_persistence()
+    for name in ("add_player_message", "save_dm_message", "delete_message"):
+        monkeypatch.setattr(rc.game_store, name, store[name])
+    monkeypatch.setattr(rc, "resolve_model", AsyncMock(return_value="gemini/test"))
+    monkeypatch.setattr(rc, "_dm_graph", graph)
+
+    events = [e async for e in rc.stream_turn("g1", "attack", model="gemini/test")]
+    got = [(e["stage"], e["label"]) for e in events if e["type"] == "status"]
+    assert got == [(s["stage"], s["label"]) for s in statuses]
+    assert events[-1]["type"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_stream_open_game_emits_progress_and_persists(monkeypatch):
+    meta = {"langgraph_node": "model"}
+    graph = FakeGraph(items=[
+        ("custom", {"type": "status", "stage": "retrieving_lore", "label": "Consulting the world lore..."}),
+        ("custom", {"type": "sources", "sources": _sources(), "recent_turns": []}),
+        ("custom", {"type": "status", "stage": "weaving_opening", "label": "Weaving the opening scene..."}),
+        ("messages", (AIMessageChunk(content="Welcome ", id="m1"), meta)),
+        ("messages", (AIMessageChunk(content="travelers.", id="m1"), meta)),
+        ("messages", (AIMessage(content="Welcome travelers.", id="m1"), meta)),
+    ])
+    store = _patch_persistence()
+    monkeypatch.setattr(rc.game_store, "get_game", lambda gid: {"id": gid, "title": "Test", "model": "gemini/test"})
+    monkeypatch.setattr(rc.game_store, "save_dm_message", store["save_dm_message"])
+    monkeypatch.setattr(rc, "resolve_model", AsyncMock(return_value="gemini/test"))
+    monkeypatch.setattr(rc, "_dm_graph", graph)
+
+    events = [e async for e in rc.stream_open_game("g1", "gemini/test")]
+    kinds = [e["type"] for e in events]
+    assert kinds == ["status", "sources", "status", "token", "token", "done"]
+    assert events[0]["stage"] == "retrieving_lore"
+    assert events[2]["stage"] == "weaving_opening"
+    assert events[-1]["turn"] == 0 and events[-1]["answer"] == "Welcome travelers."
+    assert store["calls"]["save"][1] == "Welcome travelers."
+    assert store["calls"]["save"][2] == 0
+    assert graph.calls[0][1]["opening"] is True
+    assert graph.calls[0][1]["title"] == "Test"
+
+
+@pytest.mark.asyncio
 async def test_stream_turn_deletes_player_message_on_error(monkeypatch):
     graph = FakeGraph(items=[
         ("custom", {"type": "sources", "sources": _sources(), "recent_turns": []}),

@@ -1,5 +1,6 @@
 """Game lifecycle, persisted transcript, isolation, ordering, and summaries."""
 
+import json
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import AsyncMock
 
@@ -192,6 +193,36 @@ async def test_open_game_persists_opening_narration(monkeypatch):
     assert "Player:" not in recent[0]["content"]
     assert any("You wake" in r["content"] for r in gs.get_messages_after_turn(gid, 0))
     assert gs.get_messages_after_turn(gid, 1) == []
+
+
+@pytest.mark.asyncio
+async def test_start_stream_emits_opening_progress_events(monkeypatch):
+    gid = _create("Stream Start")["id"]
+
+    async def fake_stream(game_id, model=None):
+        assert game_id == gid
+        yield {"type": "status", "stage": "retrieving_lore", "label": "Consulting the world lore..."}
+        yield {"type": "sources", "sources": {"lore": [], "summary": None, "recent": []}}
+        yield {"type": "status", "stage": "weaving_opening", "label": "Weaving the opening scene..."}
+        yield {"type": "token", "token": "Welcome"}
+        yield {
+            "type": "done", "turn": 0, "answer": "Welcome",
+            "sources": {}, "dice": [], "dm_seq": 1, "game_status": "active",
+        }
+
+    monkeypatch.setattr(games_api, "stream_open_game", fake_stream)
+    r = client.post(f"/games/{gid}/start", json={"started_by": "Ana", "stream": True})
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("text/event-stream")
+    events = [
+        json.loads(line[5:].strip())
+        for line in r.text.splitlines()
+        if line.startswith("data:")
+    ]
+    assert [e["type"] for e in events] == ["status", "sources", "status", "token", "done"]
+    assert events[0]["stage"] == "retrieving_lore"
+    assert events[2]["stage"] == "weaving_opening"
+    assert gs.get_game(gid)["status"] == "active"
 
 
 @pytest.mark.asyncio
