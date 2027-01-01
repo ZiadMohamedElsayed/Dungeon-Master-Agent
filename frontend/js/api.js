@@ -9,6 +9,12 @@ const BASE = (() => {
   return 'http://localhost:8000';
 })();
 
+async function jsonResponse(r, fallback) {
+  const data = await r.json();
+  if (!r.ok) throw new Error(data.detail || fallback);
+  return data;
+}
+
 export async function checkHealth() {
   const r = await fetch(`${BASE}/health`);
   if (!r.ok) throw new Error('offline');
@@ -22,16 +28,12 @@ export async function uploadLore(file) {
     method: 'POST',
     body: form,
   });
-  const data = await r.json();
-  if (!r.ok) throw new Error(data.detail || 'Upload failed');
-  return data;
+  return jsonResponse(r, 'Upload failed');
 }
 
 export async function deleteLore(filename) {
   const r = await fetch(`${BASE}/documents/lore/${encodeURIComponent(filename)}`, { method: 'DELETE' });
-  const data = await r.json();
-  if (!r.ok) throw new Error(data.detail || 'Delete failed');
-  return data;
+  return jsonResponse(r, 'Delete failed');
 }
 
 export async function getLoreList() {
@@ -40,23 +42,9 @@ export async function getLoreList() {
   return r.json();
 }
 
-export async function resetCampaign() {
-  const r = await fetch(`${BASE}/documents/campaign/clear`, { method: 'DELETE' });
-  if (!r.ok) throw new Error('Failed to reset campaign');
-  return r.json();
-}
-
-export async function getTurnCount() {
-  const r = await fetch(`${BASE}/chat/turns/count`);
-  if (!r.ok) throw new Error('Failed to load turn count');
-  return r.json();
-}
-
 export async function getConnections() {
   const r = await fetch(`${BASE}/connections/`);
-  const data = await r.json();
-  if (!r.ok) throw new Error(data.detail || 'Failed to load connections');
-  return data;
+  return jsonResponse(r, 'Failed to load connections');
 }
 
 export async function connectProvider(provider, apiKey, baseUrl) {
@@ -65,32 +53,77 @@ export async function connectProvider(provider, apiKey, baseUrl) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ provider, api_key: apiKey, base_url: baseUrl || null }),
   });
-  const data = await r.json();
-  if (!r.ok) throw new Error(data.detail || 'Connection failed');
-  return data;
+  return jsonResponse(r, 'Connection failed');
 }
 
-export async function exportCampaign() {
-  const r = await fetch(`${BASE}/chat/export`);
-  if (!r.ok) throw new Error('Export failed');
-  return r.json();
+// ── Games ─────────────────────────────────────────────
+export async function listGames() {
+  const r = await fetch(`${BASE}/games/`);
+  return jsonResponse(r, 'Failed to load games');
 }
 
-export async function importCampaign(file) {
-  const form = new FormData();
-  form.append('file', file);
-  const r = await fetch(`${BASE}/chat/import`, { method: 'POST', body: form });
-  const data = await r.json();
-  if (!r.ok) throw new Error(data.detail || 'Import failed');
-  return data;
+export async function createGame(title, model) {
+  const r = await fetch(`${BASE}/games/`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: title || null, model: model || null }),
+  });
+  return jsonResponse(r, 'Failed to create game');
 }
 
-export async function playTurn(query, { evaluate = false, reference = null, stream = false, onToken = null, model = null } = {}) {
+export async function getGame(gameId) {
+  const r = await fetch(`${BASE}/games/${encodeURIComponent(gameId)}`);
+  return jsonResponse(r, 'Failed to load game');
+}
+
+export async function getGameMessages(gameId, afterSeq = 0) {
+  const r = await fetch(`${BASE}/games/${encodeURIComponent(gameId)}/messages?after_seq=${afterSeq}`);
+  return jsonResponse(r, 'Failed to load messages');
+}
+
+export async function startGame(gameId, startedBy = null) {
+  const r = await fetch(`${BASE}/games/${encodeURIComponent(gameId)}/start`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ started_by: startedBy }),
+  });
+  return jsonResponse(r, 'Failed to start game');
+}
+
+export async function joinGame(gameId, userId, displayName) {
+  const r = await fetch(`${BASE}/games/${encodeURIComponent(gameId)}/join`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ user_id: userId, display_name: displayName || null }),
+  });
+  return jsonResponse(r, 'Failed to join game');
+}
+
+export async function playTurn(query, {
+  gameId,
+  evaluate = false,
+  reference = null,
+  stream = false,
+  onToken = null,
+  onEnded = null,
+  model = null,
+  playerName = null,
+  userId = null,
+} = {}) {
+  const body = {
+    game_id: gameId,
+    query,
+    evaluate,
+    reference,
+    model: model || undefined,
+    player_name: playerName || undefined,
+    user_id: userId || undefined,
+  };
   if (stream) {
     const r = await fetch(`${BASE}/chat/`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ query, evaluate, reference, stream: true, model: model || undefined }),
+      body: JSON.stringify({ ...body, stream: true }),
     });
     if (!r.ok) {
       let detail = 'The DM is silent...';
@@ -100,7 +133,17 @@ export async function playTurn(query, { evaluate = false, reference = null, stre
     const reader = r.body.getReader();
     const decoder = new TextDecoder();
     let buf = '';
-    let result = { answer: '', turn: 0, sources: { lore: [], campaign: [] }, dice: [] };
+    let result = {
+      answer: '',
+      turn: 0,
+      sources: { lore: [], summary: null, recent: [] },
+      dice: [],
+      ended: false,
+      end_reason: null,
+      game_status: 'active',
+      player_seq: 0,
+      dm_seq: 0,
+    };
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -121,10 +164,14 @@ export async function playTurn(query, { evaluate = false, reference = null, stre
           if (onToken) onToken(note, result.answer);
         } else if (evt.type === 'sources') {
           result.sources = evt.sources;
+        } else if (evt.type === 'ended') {
+          result.ended = true;
+          result.end_reason = evt.reason;
+          if (onEnded) onEnded(evt.reason);
         } else if (evt.type === 'error') {
           throw new Error(evt.message || 'The DM is silent...');
         } else if (evt.type === 'done') {
-          result = { ...result, turn: evt.turn, answer: evt.answer, sources: evt.sources };
+          result = { ...result, ...evt, answer: evt.answer, sources: evt.sources };
         }
       }
     }
@@ -133,9 +180,7 @@ export async function playTurn(query, { evaluate = false, reference = null, stre
   const r = await fetch(`${BASE}/chat/`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ query, evaluate, reference, model: model || undefined }),
+    body: JSON.stringify(body),
   });
-  const data = await r.json();
-  if (!r.ok) throw new Error(data.detail || 'The DM is silent...');
-  return data;
+  return jsonResponse(r, 'The DM is silent...');
 }

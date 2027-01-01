@@ -38,17 +38,22 @@
     </div>
 
     <div class="sidebar-section">
-      <div class="section-label">⚔️ Campaign</div>
+      <div class="section-label">⚔️ Games</div>
       <div class="turn-counter">
         <span class="num" id="turnNum">0</span>
         <span class="label">Turns Played</span>
       </div>
       <div class="campaign-controls">
-        <button class="btn danger" id="resetBtn">🔥 Reset Campaign</button>
-        <button class="btn" id="saveBtn">💾 Save Campaign</button>
-        <button class="btn" id="loadBtn">📂 Load Campaign</button>
-        <input type="file" id="campaignFile" accept=".json" style="display:none" />
+        <button class="btn" id="newGameBtn">＋ New Game</button>
+        <button class="btn" id="joinGameBtn">⇥ Join Game</button>
       </div>
+      <div class="game-banner" id="gameBanner" hidden></div>
+      <div class="game-id-row" id="gameIdRow" hidden>
+        <span class="game-id-label">Game ID</span>
+        <code class="game-id-value" id="gameIdValue"></code>
+        <button type="button" class="copy-id-btn" id="copyGameIdBtn" title="Copy game ID">⧉</button>
+      </div>
+      <div class="game-list" id="gameList"></div>
     </div>
   </aside>
 
@@ -56,7 +61,7 @@
     <div class="messages" id="messages">
       <div class="empty-state" id="emptyState">
         <div class="big-icon">🎲</div>
-        <p>Upload your world lore, then speak your first action to begin the adventure...</p>
+        <p>Upload your world lore, then create a new game to begin the adventure...</p>
       </div>
     </div>
 
@@ -95,6 +100,27 @@
     <div class="modal-actions">
       <button type="button" class="btn" id="cancelConnect">Cancel</button>
       <button type="submit" class="btn primary" id="connectSubmit">Connect</button>
+    </div>
+  </form>
+</div>
+
+<div class="modal-backdrop" id="joinModal" hidden>
+  <form class="modal-card" id="joinForm">
+    <h2>Join a Game</h2>
+    <label>Your adventurer name
+      <input id="joinNameInput" maxlength="80" autocomplete="off" placeholder="Adventurer" />
+    </label>
+    <label>Game ID
+      <input id="joinGameIdInput" autocomplete="off" placeholder="Paste a game ID" />
+    </label>
+    <div class="join-games-wrap">
+      <div class="join-games-label">Or pick an open game</div>
+      <div class="join-games" id="joinGameList"></div>
+    </div>
+    <p class="modal-error" id="joinError"></p>
+    <div class="modal-actions">
+      <button type="button" class="btn" id="cancelJoin">Cancel</button>
+      <button type="submit" class="btn primary" id="joinSubmit">Join</button>
     </div>
   </form>
 </div>
