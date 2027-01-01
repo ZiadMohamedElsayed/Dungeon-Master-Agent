@@ -1,4 +1,21 @@
 services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-dm}
+      POSTGRES_USER: ${POSTGRES_USER:-dm}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dm}
+    ports:
+      - "5433:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-dm} -d ${POSTGRES_DB:-dm}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
   backend:
     build: ./backend
     ports:
@@ -8,7 +25,10 @@ services:
       - ./backend/.env
     environment:
       LORE_DB_PERSIST_DIR: /app/dp/world_lore
-      CAMPAIGN_DB_PERSIST_DIR: /app/dp/campaign_history
+      DATABASE_URL: postgresql://${POSTGRES_USER:-dm}:${POSTGRES_PASSWORD:-dm}@db:5432/${POSTGRES_DB:-dm}
+    depends_on:
+      db:
+        condition: service_healthy
     volumes:
       - chroma_data:/app/dp
       - hf_cache:/opt/hf-cache
@@ -32,3 +52,4 @@ services:
 volumes:
   chroma_data:
   hf_cache:
+  pg_data:

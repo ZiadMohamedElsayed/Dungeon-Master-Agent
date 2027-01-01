@@ -22,7 +22,7 @@ export function hideEmptyState() {
   if (el) el.remove();
 }
 
-export function showEmptyState(text = 'Upload your world lore, then speak your first action to begin the adventure...') {
+export function showEmptyState(text = 'Upload your world lore, then create a new game to begin the adventure...') {
   messagesEl.innerHTML = `
     <div class="empty-state" id="emptyState">
       <div class="big-icon">🎲</div>
@@ -30,12 +30,12 @@ export function showEmptyState(text = 'Upload your world lore, then speak your f
     </div>`;
 }
 
-export function appendPlayerMessage(text) {
+export function appendPlayerMessage(text, playerName = null) {
   const el = document.createElement('div');
   el.className = 'message player';
   el.innerHTML = `
     <div class="msg-header">
-      <span class="role">⚔ Adventurer</span>
+      <span class="role">⚔ ${escHtml(playerName || 'Adventurer')}</span>
     </div>
     <div class="msg-body">${escHtml(text)}</div>
   `;
@@ -43,41 +43,48 @@ export function appendPlayerMessage(text) {
   scrollBottom();
 }
 
-export function appendDMMessage(text, turn, sources) {
-  const id = 'src-' + Date.now();
-  const hasLore     = sources?.lore?.length > 0;
-  const hasCampaign = sources?.campaign?.length > 0;
-  const hasSources  = hasLore || hasCampaign;
+export function appendDMMessage(text, turn, sources, dice = null) {
+  const id = 'src-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7);
+  const hasLore = sources?.lore?.length > 0;
+  const summary = sources?.summary;
+  const hasSummary = !!(summary && summary.snippet);
+  const hasRecent = sources?.recent?.length > 0;
+  const hasSources = hasLore || hasSummary || hasRecent;
 
   const loreSrcs = [...new Map((sources?.lore || []).map(s => [s.source, s])).values()]
-  .map(s => `
-    <div class="source-chip">
-      <span class="chip-file">📜 ${escHtml(s.source)}</span>
-      <span class="chip-snippet">${escHtml(s.snippet)}</span>
-    </div>`).join('');
-
-  const campSrcs = [...new Map((sources?.campaign || []).map(s => [s.source, s])).values()]
     .map(s => `
       <div class="source-chip">
-        <span class="chip-file">⚔ ${escHtml(s.source)}</span>
+        <span class="chip-file">📜 ${escHtml(s.source)}</span>
         <span class="chip-snippet">${escHtml(s.snippet)}</span>
       </div>`).join('');
-      
+
+  const recentSrcs = (sources?.recent || []).map(r => `
+    <div class="source-chip">
+      <span class="chip-file">↩ Turn ${escHtml(r.turn)}</span>
+      <span class="chip-snippet">${escHtml(r.snippet)}</span>
+    </div>`).join('');
+
+  const diceHtml = (dice || []).length
+    ? `<div class="dice-log">${dice.map(d => `<div class="dice-note">🎲 ${escHtml(d.result)}</div>`).join('')}</div>`
+    : '';
+
   const el = document.createElement('div');
   el.className = 'message dm';
   el.innerHTML = `
     <div class="msg-header">
       <span class="role">☠ Dungeon Master</span>
-      <span class="turn-badge">Turn ${turn}</span>
+      ${turn > 0 ? `<span class="turn-badge">Turn ${escHtml(turn)}</span>` : ''}
     </div>
     <div class="msg-body">${formatDMText(text)}</div>
+    ${diceHtml}
     ${hasSources ? `
       <div class="sources-toggle" data-target="${id}">
         <span class="arrow">▶</span> Sources consulted
       </div>
       <div class="sources-panel" id="${id}">
-        ${hasLore     ? `<div class="source-group"><div class="source-group-label">World Lore</div>${loreSrcs}</div>` : ''}
-        ${hasCampaign ? `<div class="source-group"><div class="source-group-label">Campaign History</div>${campSrcs}</div>` : ''}
+        ${hasLore ? `<div class="source-group"><div class="source-group-label">World Lore</div>${loreSrcs}</div>` : ''}
+        ${hasSummary ? `<div class="source-group"><div class="source-group-label">Campaign Summary</div><div class="source-chip"><span class="chip-snippet">${escHtml(summary.snippet)}</span></div></div>` : ''}
+        ${hasRecent ? `<div class="source-group"><div class="source-group-label">Recent Turns</div>${recentSrcs}</div>` : ''}
       </div>
     ` : ''}
   `;
@@ -87,13 +94,30 @@ export function appendDMMessage(text, turn, sources) {
   if (toggle) {
     toggle.addEventListener('click', () => {
       const panel = document.getElementById(toggle.dataset.target);
-      const open  = panel.classList.toggle('open');
+      const open = panel.classList.toggle('open');
       toggle.classList.toggle('open', open);
     });
   }
 
   messagesEl.appendChild(el);
   scrollBottom();
+}
+
+export function renderTranscript(messages, emptyText) {
+  messagesEl.innerHTML = '';
+  if (!messages || !messages.length) {
+    showEmptyState(emptyText);
+    return;
+  }
+  for (const msg of messages) {
+    if (msg.role === 'player') {
+      appendPlayerMessage(msg.content, msg.player_name);
+    } else if (msg.role === 'dm') {
+      appendDMMessage(msg.content, msg.turn, msg.sources, msg.dice);
+    } else {
+      appendSystemMessage(msg.content);
+    }
+  }
 }
 
 export function appendSystemMessage(text, isError = false) {
@@ -115,7 +139,7 @@ export function appendStreamingDM() {
   const body = el.querySelector('.msg-body');
   return {
     update: (fullText) => { body.innerHTML = formatDMText(fullText); scrollBottom(); },
-    finish: (fullText, turn, sources) => { el.remove(); appendDMMessage(fullText, turn, sources); },
+    finish: (fullText, turn, sources, dice) => { el.remove(); appendDMMessage(fullText, turn, sources, dice); },
   };
 }
 

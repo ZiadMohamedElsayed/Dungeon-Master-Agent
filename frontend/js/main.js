@@ -1,9 +1,15 @@
-import { checkHealth, playTurn, getTurnCount, getConnections, connectProvider } from './api.js';
-import { hideEmptyState, appendPlayerMessage, appendDMMessage, appendSystemMessage, appendTyping } from './chat.js';
+import {
+  checkHealth, playTurn, getConnections, connectProvider,
+  listGames, createGame, getGame, getGameMessages, startGame, joinGame,
+} from './api.js';
+import {
+  hideEmptyState, appendPlayerMessage, appendDMMessage, appendSystemMessage,
+  appendTyping, appendStreamingDM, renderTranscript, showEmptyState,
+} from './chat.js';
 import { setStatus, setTurnCount, refreshLoreList, initSidebar, showToast } from './sidebar.js';
 
 const textarea = document.getElementById('queryInput');
-const sendBtn  = document.getElementById('sendBtn');
+const sendBtn = document.getElementById('sendBtn');
 const streamToggle = document.getElementById('streamToggle');
 const evalToggle = document.getElementById('evalToggle');
 const modelSelect = document.getElementById('modelSelect');
@@ -18,8 +24,48 @@ const baseUrlRow = document.getElementById('baseUrlRow');
 const connectError = document.getElementById('connectError');
 const connectSubmit = document.getElementById('connectSubmit');
 const cancelConnect = document.getElementById('cancelConnect');
+const gameList = document.getElementById('gameList');
+const gameBanner = document.getElementById('gameBanner');
+const newGameBtn = document.getElementById('newGameBtn');
+const joinGameBtn = document.getElementById('joinGameBtn');
+const gameIdRow = document.getElementById('gameIdRow');
+const gameIdValue = document.getElementById('gameIdValue');
+const copyGameIdBtn = document.getElementById('copyGameIdBtn');
+const joinModal = document.getElementById('joinModal');
+const joinForm = document.getElementById('joinForm');
+const joinNameInput = document.getElementById('joinNameInput');
+const joinGameIdInput = document.getElementById('joinGameIdInput');
+const joinGameList = document.getElementById('joinGameList');
+const joinError = document.getElementById('joinError');
+const cancelJoin = document.getElementById('cancelJoin');
+const joinSubmit = document.getElementById('joinSubmit');
+
 const MODEL_STORAGE_KEY = 'dm.model';
+const GAME_STORAGE_KEY = 'dm.game';
+const PLAYER_ID_KEY = 'dm.playerId';
+const PLAYER_NAME_KEY = 'dm.playerName';
+
 let providers = [];
+let games = [];
+let currentGame = null;
+let lastSeq = 0;
+let sending = false;
+
+function esc(s) {
+  return String(s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function playerIdentity() {
+  let id = localStorage.getItem(PLAYER_ID_KEY);
+  if (!id) {
+    id = (crypto.randomUUID && crypto.randomUUID()) || `p-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    localStorage.setItem(PLAYER_ID_KEY, id);
+  }
+  const name = localStorage.getItem(PLAYER_NAME_KEY) || 'Adventurer';
+  return { userId: id, playerName: name };
+}
 
 // ── Init ──────────────────────────────────────────────
 async function init() {
@@ -27,9 +73,9 @@ async function init() {
   await Promise.all([
     ping(),
     refreshLoreList(),
-    loadTurnCount(),
     loadConnections(),
   ]);
+  await loadGames();
   textarea.focus();
 }
 
@@ -84,7 +130,8 @@ async function loadConnections(preferModel = null) {
       modelSelect.appendChild(opt);
     }
     const saved = localStorage.getItem(MODEL_STORAGE_KEY);
-    const chosen = [preferModel, saved, data.default, models[0]].find(m => m && models.includes(m));
+    const chosen = [preferModel, currentGame?.model, saved, data.default, models[0]]
+      .find(m => m && models.includes(m));
     modelSelect.value = chosen;
     if (chosen) localStorage.setItem(MODEL_STORAGE_KEY, chosen);
     modelSelect.disabled = false;
@@ -130,14 +177,265 @@ async function ping() {
   }
 }
 
-async function loadTurnCount() {
+// ── Games ─────────────────────────────────────────────
+const STATUS_LABELS = { lobby: 'Lobby', active: 'Active', ended: 'Ended' };
+
+async function loadGames() {
   try {
-    const data = await getTurnCount();
-    setTurnCount(data.turns ?? 0);
+    const data = await listGames();
+    games = data.games || [];
   } catch {
+    games = [];
+  }
+  renderGameList();
+  if (!games.length) {
+    currentGame = null;
+    localStorage.removeItem(GAME_STORAGE_KEY);
     setTurnCount(0);
+    renderGameChrome();
+    renderTranscript([], 'Create a new game to begin the adventure...');
+    return;
+  }
+  const saved = localStorage.getItem(GAME_STORAGE_KEY);
+  const target = currentGame?.id || (games.some(g => g.id === saved) ? saved : games[0].id);
+  await selectGame(target);
+}
+
+function renderGameList() {
+  if (!games.length) {
+    gameList.innerHTML = '<div class="game-empty">No games yet</div>';
+    return;
+  }
+  gameList.innerHTML = games.map(g => `
+    <button type="button" class="game-item ${currentGame?.id === g.id ? 'selected' : ''}" data-id="${esc(g.id)}">
+      <span class="game-title">${esc(g.title)}</span>
+      <span class="game-meta">
+        <span class="status-badge ${esc(g.status)}">${STATUS_LABELS[g.status] || esc(g.status)}</span>
+        <span>${g.turn_count ?? 0}t</span>
+      </span>
+    </button>
+  `).join('');
+  gameList.querySelectorAll('.game-item').forEach(btn => {
+    btn.addEventListener('click', () => selectGame(btn.dataset.id));
+  });
+}
+
+function renderGameChrome() {
+  if (!currentGame) {
+    gameBanner.hidden = true;
+    gameBanner.innerHTML = '';
+    gameIdRow.hidden = true;
+    gameIdValue.textContent = '';
+    textarea.disabled = true;
+    sendBtn.disabled = true;
+    textarea.placeholder = 'Create a new game to begin...';
+    return;
+  }
+  gameIdRow.hidden = false;
+  gameIdValue.textContent = currentGame.id;
+  gameIdValue.title = currentGame.id;
+  if (currentGame.status === 'lobby') {
+    gameBanner.hidden = false;
+    gameBanner.innerHTML = `
+      <span class="banner-text">Lobby — ready when you are.</span>
+      <button type="button" class="btn primary" id="startGameBtn">▶ Start Game</button>
+    `;
+    gameBanner.querySelector('#startGameBtn').addEventListener('click', onStartGame);
+  } else if (currentGame.status === 'ended') {
+    gameBanner.hidden = false;
+    gameBanner.innerHTML = `
+      <span class="banner-text">☠ Game Over${currentGame.end_reason ? ` — ${esc(currentGame.end_reason)}` : ''}</span>
+      <button type="button" class="btn" id="newGameFromEnd">＋ New Game</button>
+    `;
+    gameBanner.querySelector('#newGameFromEnd').addEventListener('click', onCreateGame);
+  } else {
+    gameBanner.hidden = true;
+    gameBanner.innerHTML = '';
+  }
+  const active = currentGame.status === 'active' && !sending;
+  textarea.disabled = !active;
+  sendBtn.disabled = !active;
+  textarea.placeholder = currentGame.status === 'lobby'
+    ? 'Press Start Game to begin...'
+    : currentGame.status === 'ended'
+      ? 'This game has ended.'
+      : 'Describe your action or speak to the world...';
+  if (currentGame.model && [...modelSelect.options].some(o => o.value === currentGame.model)) {
+    modelSelect.value = currentGame.model;
   }
 }
+
+async function selectGame(gameId) {
+  try {
+    const game = await getGame(gameId);
+    currentGame = game;
+    localStorage.setItem(GAME_STORAGE_KEY, game.id);
+    lastSeq = Math.max(0, ...(game.messages || []).map(m => m.seq || 0));
+    renderTranscript(game.messages, 'The story awaits the first move...');
+    setTurnCount(game.turn_count ?? 0);
+    renderGameChrome();
+    renderGameList();
+  } catch (err) {
+    showToast(`✗ ${err.message}`, 'error');
+  }
+}
+
+async function refreshCurrentGame() {
+  if (!currentGame) return;
+  try {
+    const game = await getGame(currentGame.id);
+    currentGame = game;
+    lastSeq = Math.max(0, ...(game.messages || []).map(m => m.seq || 0));
+    renderTranscript(game.messages, 'The story awaits the first move...');
+    setTurnCount(game.turn_count ?? 0);
+  } catch {}
+  renderGameChrome();
+  renderGameList();
+}
+
+async function onCreateGame() {
+  if (!modelSelect?.value) {
+    openConnectModal();
+    return;
+  }
+  const title = prompt('Name this adventure:', 'New Adventure');
+  if (title === null) return;
+  try {
+    const game = await createGame(title.trim() || 'New Adventure', modelSelect.value);
+    const { userId, playerName } = playerIdentity();
+    try { await joinGame(game.id, userId, playerName); } catch {}
+    currentGame = game;
+    await loadGames();
+    await selectGame(game.id);
+    showToast('✦ Game created — press Start Game when ready', 'success');
+  } catch (err) {
+    showToast(`✗ ${err.message}`, 'error');
+  }
+}
+
+async function onStartGame() {
+  if (!currentGame) return;
+  const { playerName } = playerIdentity();
+  const button = document.getElementById('startGameBtn');
+  if (button) {
+    button.disabled = true;
+    button.textContent = 'Starting...';
+  }
+  try {
+    await startGame(currentGame.id, playerName);
+    await refreshCurrentGame();
+    await loadGames();
+    showToast('⚔ The adventure begins!', 'success');
+    textarea.focus();
+  } catch (err) {
+    showToast(`✗ ${err.message}`, 'error');
+    renderGameChrome();
+  }
+}
+
+async function onJoinGame() {
+  joinError.textContent = '';
+  joinNameInput.value = localStorage.getItem(PLAYER_NAME_KEY) || 'Adventurer';
+  joinGameIdInput.value = '';
+  joinModal.hidden = false;
+  joinNameInput.focus();
+  joinNameInput.select();
+  renderJoinGameList([]);
+  try {
+    const data = await listGames();
+    renderJoinGameList((data.games || []).filter(g => g.status !== 'ended'));
+  } catch {}
+}
+
+function closeJoinModal() {
+  joinModal.hidden = true;
+}
+
+function renderJoinGameList(items) {
+  if (!items.length) {
+    joinGameList.innerHTML = '<div class="join-game-empty">No open games — paste a game ID above.</div>';
+    return;
+  }
+  joinGameList.innerHTML = items.map(g => `
+    <button type="button" class="game-item join-game-item" data-id="${esc(g.id)}">
+      <span class="game-title">${esc(g.title)}</span>
+      <span class="game-meta">
+        <span class="status-badge ${esc(g.status)}">${STATUS_LABELS[g.status] || esc(g.status)}</span>
+        <span>${g.turn_count ?? 0}t</span>
+      </span>
+    </button>
+  `).join('');
+  joinGameList.querySelectorAll('.join-game-item').forEach(btn => {
+    btn.addEventListener('click', () => {
+      joinGameIdInput.value = btn.dataset.id;
+      joinGameList.querySelectorAll('.join-game-item')
+        .forEach(b => b.classList.toggle('selected', b === btn));
+      joinError.textContent = '';
+    });
+  });
+}
+
+async function onJoinSubmit(e) {
+  e.preventDefault();
+  const gameId = joinGameIdInput.value.trim();
+  if (!gameId) {
+    joinError.textContent = 'Enter or pick a game ID first.';
+    return;
+  }
+  const cleanName = joinNameInput.value.trim() || 'Adventurer';
+  localStorage.setItem(PLAYER_NAME_KEY, cleanName);
+  const { userId } = playerIdentity();
+  joinSubmit.disabled = true;
+  joinError.textContent = '';
+  try {
+    await joinGame(gameId, userId, cleanName);
+    closeJoinModal();
+    await loadGames();
+    await selectGame(gameId);
+    showToast('✦ Joined game', 'success');
+  } catch (err) {
+    joinError.textContent = err.message;
+  } finally {
+    joinSubmit.disabled = false;
+  }
+}
+
+async function copyGameId() {
+  if (!currentGame) return;
+  try {
+    await navigator.clipboard.writeText(currentGame.id);
+    showToast('✦ Game ID copied', 'success');
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = currentGame.id;
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand('copy');
+      showToast('✦ Game ID copied', 'success');
+    } catch {
+      showToast('✗ Could not copy — select the ID manually', 'error');
+    }
+    ta.remove();
+  }
+}
+
+newGameBtn?.addEventListener('click', onCreateGame);
+joinGameBtn?.addEventListener('click', onJoinGame);
+copyGameIdBtn?.addEventListener('click', copyGameId);
+joinForm?.addEventListener('submit', onJoinSubmit);
+cancelJoin?.addEventListener('click', closeJoinModal);
+
+// Poll for messages/status changes from other players.
+setInterval(async () => {
+  if (!currentGame || currentGame.status !== 'active' || sending) return;
+  try {
+    const { messages } = await getGameMessages(currentGame.id, lastSeq);
+    if (messages && messages.length) {
+      await refreshCurrentGame();
+    }
+  } catch {}
+}, 3000);
 
 // ── Input handling ────────────────────────────────────
 textarea.addEventListener('keydown', e => {
@@ -170,7 +468,15 @@ function tryDice(query) {
 // ── Send turn ─────────────────────────────────────────
 async function sendTurn() {
   const query = textarea.value.trim();
-  if (!query) return;
+  if (!query || sending) return;
+  if (!currentGame) {
+    showToast('Create a new game first', 'error');
+    return;
+  }
+  if (currentGame.status !== 'active') {
+    showToast(currentGame.status === 'lobby' ? 'Start the game first' : 'This game has ended', 'error');
+    return;
+  }
 
   textarea.value = '';
   textarea.style.height = 'auto';
@@ -178,50 +484,66 @@ async function sendTurn() {
 
   const dice = tryDice(query);
   if (dice) {
-    appendPlayerMessage(query);
+    appendPlayerMessage(query, playerIdentity().playerName);
     appendDMMessage(dice, '', null);
     return;
   }
-  const model = modelSelect?.value || '';
+
+  const model = currentGame.model || modelSelect?.value || '';
   if (!model) {
     openConnectModal();
     return;
   }
-  appendPlayerMessage(query);
+  const { userId, playerName } = playerIdentity();
+  appendPlayerMessage(query, playerName);
 
   const typingEl = appendTyping();
-  sendBtn.disabled = true;
+  sending = true;
+  renderGameChrome();
   const useStream = streamToggle?.checked ?? false;
   const useEval = evalToggle?.checked ?? false;
 
   try {
+    let data;
     if (useStream) {
-      // live-update a placeholder DM bubble
       typingEl.remove();
-      const { appendStreamingDM } = await import('./chat.js');
-      const { update, finish } = appendStreamingDM();
-      const data = await playTurn(query, {
+      const streaming = appendStreamingDM();
+      data = await playTurn(query, {
+        gameId: currentGame.id,
         stream: true,
         evaluate: useEval,
         model,
-        onToken: (tok, full) => update(full),
+        playerName,
+        userId,
+        onToken: (tok, full) => streaming.update(full),
       });
-      finish(data.answer, data.turn, data.sources);
-      setTurnCount(data.turn);
-      if (data.evaluation) appendSystemMessage(`✨ eval: ${JSON.stringify(data.evaluation)}`);
+      streaming.finish(data.answer, data.turn, data.sources, data.dice);
     } else {
-      const data = await playTurn(query, { evaluate: useEval, model });
+      data = await playTurn(query, {
+        gameId: currentGame.id,
+        evaluate: useEval,
+        model,
+        playerName,
+        userId,
+      });
       typingEl.remove();
-      appendDMMessage(data.answer, data.turn, data.sources);
-      setTurnCount(data.turn);
-      if (data.evaluation) appendSystemMessage(`✨ eval: ${JSON.stringify(data.evaluation)}`);
+      appendDMMessage(data.answer, data.turn, data.sources, data.dice);
+    }
+    setTurnCount(data.turn);
+    await refreshCurrentGame();
+    await loadGames();
+    if (data.evaluation) appendSystemMessage(`✨ eval: ${JSON.stringify(data.evaluation)}`);
+    if (currentGame?.status === 'ended') {
+      showToast('☠ The game has ended', 'success');
     }
   } catch (err) {
     typingEl.remove();
     appendSystemMessage(`⚠ ${err.message}`, true);
     showToast(`✗ ${err.message}`, 'error');
+    await refreshCurrentGame();
   } finally {
-    sendBtn.disabled = false;
+    sending = false;
+    renderGameChrome();
     textarea.focus();
   }
 }

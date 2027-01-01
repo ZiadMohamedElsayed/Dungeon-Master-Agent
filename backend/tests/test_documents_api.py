@@ -33,18 +33,16 @@ def test_upload_validation():
     assert empty.status_code == 400
 
 
-def test_campaign_clear():
-    body = b"Turn log filler. " * 20
-    client.post("/documents/campaign/upload", files={"file": ("c1.txt", body)})
-    assert client.delete("/documents/campaign/clear").status_code == 200
-    assert client.get("/documents/campaign/list").json()["documents"] == []
+def test_campaign_routes_removed():
+    assert client.post("/documents/campaign/upload", files={"file": ("c1.txt", b"x")}).status_code == 404
+    assert client.delete("/documents/campaign/clear").status_code == 404
 
 
 def test_empty_query_rejected():
-    assert client.post("/chat/", json={"query": ""}).status_code == 422
+    assert client.post("/chat/", json={"game_id": "g", "query": ""}).status_code == 422
 
 
 def test_cache_stats_shape():
     stats = client.get("/chat/cache/stats").json()
     assert set(stats) == {"embeddings", "retrieval_entries", "judge_entries", "epochs"}
-    assert set(stats["epochs"]) == {"lore", "campaign"}
+    assert set(stats["epochs"]) == {"lore"}

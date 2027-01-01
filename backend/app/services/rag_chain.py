@@ -9,46 +9,37 @@ from langchain_core.messages import (
     SystemMessage,
     ToolMessage,
 )
-from langchain_core.runnables import (
-    RunnableConfig,
-    RunnableParallel,
-    RunnableLambda,
-    RunnablePassthrough,
-)
+from langchain_core.runnables import RunnableConfig
 from langchain_core.documents import Document
+from langchain_core.tools import tool
 from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph, add_messages
-from langgraph.prebuilt import ToolNode, tools_condition
-from app.core.vectorstore import (
-    get_lore_retriever,
-    get_campaign_retriever,
-    campaign_vectorstore,
-    collection_epoch,
-    bump_collection_epoch,
-    embeddings,
-)
+from langgraph.prebuilt import ToolNode
+from app.core.vectorstore import get_lore_retriever, collection_epoch, embeddings
 from app.core.tracing import traceable, current_run_id, post_feedback_background
 from app.services.reranker import rerank
 from app.services.dice import roll_dice
 from app.services.evaluator import _JUDGE_CACHE as _JUDGE_CACHE_STORE
 from app.services.llm import InvalidModelError, connection_version, get_chat_model, resolve_model
+from app.services import games as game_store
 from app.core.config import settings
 from collections import OrderedDict
-from datetime import datetime, timezone
 
 DICE_INSTRUCTIONS = """Dice (mandatory): whenever the player attempts an attack, skill check, saving throw, or any action with a chance-based outcome, you MUST call the `roll_dice` tool BEFORE narrating the outcome — never decide success/failure yourself. Pick the fitting notation (attacks/ability checks: '1d20'; weapon damage: e.g. '1d8+2'; pick locks/sneak: '1d20+modifier'). Narrate the outcome strictly from the real rolled total: high roll = success, low roll = failure or complication. State the roll naturally in character (e.g. 'The blade bites deep — a clean strike!'). Never reveal tool-call mechanics in character."""
+
+ENDGAME_INSTRUCTIONS = """Endgame (rare): when the party's quest reaches a clear, satisfying conclusion (the villain is defeated, the goal is achieved, or the story has truly ended), write a closing narration and call the `end_game` tool with a short reason. Do not call `end_game` mid-adventure or just because a scene ended."""
 
 SYSTEM_PROMPT = """You are an expert, immersive Dungeon Master running a tabletop RPG session.
 You have access to three kinds of context:
 
 1. **World Lore** – The deep history, factions, geography, religions, magic systems, and lore of the world. Use this for world-building details, NPC backgrounds, location descriptions, and anything that exists in the established fiction.
 
-2. **Campaign History** – Semantically retrieved past events, decisions, and consequences from this campaign. Use this to maintain continuity with older sessions and ongoing plot threads.
+2. **Campaign Summary** – A rolling summary of older events, decisions, and consequences from this game. Use this to maintain continuity with earlier parts of the story.
 
-3. **Recent Turns** – The last few turns quoted verbatim (short-term memory). This is the immediate conversational state — always prefer it over older retrieved summaries when they conflict, and use it to resolve pronouns ("him", "it", "there") and follow-up actions.
+3. **Recent Turns** – The last few turns quoted verbatim (short-term memory). This is the immediate conversational state — always prefer it over the older summary when they conflict, and use it to resolve pronouns ("him", "it", "there") and follow-up actions.
 
 Your responsibilities:
-- Stay strictly consistent with retrieved lore and campaign history. Never contradict established facts.
+- Stay strictly consistent with retrieved lore and campaign summary. Never contradict established facts.
 - Clearly distinguish world-lore flavor from campaign-specific continuity in your narration.
 - If the context does not cover something, improvise creatively but stay tonally consistent with the retrieved material.
 - Narrate in vivid, second-person present tense ("You see...", "The guard snarls at you...").
@@ -58,9 +49,27 @@ Your responsibilities:
 
 {DICE_INSTRUCTIONS}
 
-Respond only as the Dungeon Master.""".replace("{DICE_INSTRUCTIONS}", DICE_INSTRUCTIONS)
+{ENDGAME_INSTRUCTIONS}
+
+Respond only as the Dungeon Master.""".replace("{DICE_INSTRUCTIONS}", DICE_INSTRUCTIONS).replace("{ENDGAME_INSTRUCTIONS}", ENDGAME_INSTRUCTIONS)
 
 HUMAN_TEMPLATE = "{lore_context}\n\n{campaign_context}\n\n{recent_context}\n\nPlayer action: {query}\n\n(Reminder: if this action could succeed or fail — attack, check, save, sneak, persuade — call the roll_dice tool FIRST and narrate strictly from the real result. Never narrate an outcome before rolling.)"
+
+OPENING_INSTRUCTIONS = (
+    "This is the opening scene of a brand-new adventure. Introduce the setting and an immediate "
+    "inciting situation or call to action drawn from the World Lore when relevant, then end with a "
+    "clear decision point inviting the players to act. Do not roll dice and do not end the game."
+)
+
+OPENING_TEMPLATE = "{lore_context}\n\n{campaign_context}\n\n{recent_context}\n\nGame title: {title}\n\n{opening_instructions}"
+
+END_GAME_PREFIX = "Game ended: "
+
+
+@tool
+def end_game(reason: str) -> str:
+    """Call only when the adventure has reached a true conclusion. Ends the game with a concise reason."""
+    return f"{END_GAME_PREFIX}{reason}"
 
 
 def _human_content(formatted: dict) -> str:
@@ -68,6 +77,7 @@ def _human_content(formatted: dict) -> str:
         k: formatted.get(k, "")
         for k in ("lore_context", "campaign_context", "recent_context", "query")
     })
+
 
 def _format_docs(docs: list, header: str) -> str:
     if not docs:
@@ -78,69 +88,11 @@ def _format_docs(docs: list, header: str) -> str:
         lines.append(f"[{i}] (source: {source})\n{doc.page_content.strip()}")
     return "\n\n".join(lines)
 
-def _save_turn_to_campaign(player_action: str, dm_response: str, turn: int):
-    """Persist the current turn as a document in the campaign vectorstore."""
-    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-    content = f"[Turn {turn} | {timestamp}]\nPlayer: {player_action}\nDM: {dm_response}"
-    doc = Document(
-        page_content=content,
-        metadata={
-            "source": "campaign_history",
-            "turn": turn,
-            "timestamp": timestamp,
-            "type": "turn_log",
-        },
-    )
-    campaign_vectorstore.add_documents([doc])
-    bump_collection_epoch("campaign")  # new turn is retrievable → bust cache
 
-
-def _get_turn_count() -> int:
-    """Next turn number = max(existing turn)+1 (safe against deletes)."""
-    try:
-        results = campaign_vectorstore._collection.get(
-            where={"type": {"$eq": "turn_log"}},
-            include=["metadatas"],
-        )
-        metadatas = results.get("metadatas") or []
-        if not metadatas:
-            return 1
-        turns = [m.get("turn", 0) for m in metadatas if isinstance(m, dict)]
-        return max(turns, default=0) + 1
-    except Exception:
-        return 1
-
-
-def get_turn_count() -> int:
-    """Public: how many turns have been played (for the turn counter)."""
-    return _get_turn_count() - 1
-
-
-def get_campaign_history(limit: int = 50) -> list:
-    try:
-        results = campaign_vectorstore._collection.get(
-            where={"type": {"$eq": "turn_log"}},
-            include=["metadatas", "documents"],
-            limit=limit,
-        )
-        docs = results.get("documents") or []
-        metas = results.get("metadatas") or []
-        turns = sorted(
-            [{"content": d, **(m or {})} for d, m in zip(docs, metas)],
-            key=lambda x: x.get("turn", 0),
-        )
-        return turns
-    except Exception:
-        return []
-
-def get_recent_turns(limit: int | None = None) -> list:
-    """Short-term memory: last N turns verbatim, oldest-first."""
-    n = limit if limit is not None else settings.short_term_turns
-    if n <= 0:
-        return []
-    # get_campaign_history returns oldest-first, already sorted by turn
-    turns = get_campaign_history(limit=1000)
-    return turns[-n:] if len(turns) > n else turns
+def _format_summary(summary: dict | None) -> str:
+    if not summary or not summary.get("summary_text"):
+        return "[Campaign Summary: none yet — this is the beginning of the adventure]\n"
+    return f"=== Campaign Summary (through turn {summary['up_to_turn']}) ===\n{summary['summary_text'].strip()}"
 
 
 def _format_recent_turns(turns: list) -> str:
@@ -156,68 +108,61 @@ def _format_recent_turns(turns: list) -> str:
     return "\n\n".join(lines)
 
 
-retrieval_step = RunnableParallel(
-    lore_raw = RunnableLambda(lambda q: get_lore_retriever().invoke(q)),
-    campaign_raw = RunnableLambda(lambda q: get_campaign_retriever().invoke(q)),
-    query=RunnablePassthrough()
-)
-
 def _normalize_query(query: str) -> str:
     return " ".join(query.lower().split())
 
 
 # Retrieval cache, keyed per store: (store, epoch, normalized query).
-# Epochs bump on every write (lore edits, turn auto-saves), so entries
-# never go stale; LRU-bounded. The lore half hits constantly (stable
-# content); the campaign half dedupes back-to-back duplicates/retries.
+# Epochs bump on every write (lore edits), so entries never go stale; LRU-bounded.
 _RETRIEVAL_CACHE: OrderedDict = OrderedDict()
 
 
-async def _cached_retrieval(query: str) -> tuple:
-    """Retrieve + CrossEncoder-rerank both stores, served from cache on hits."""
+async def _cached_retrieval(query: str) -> list:
+    """Retrieve + CrossEncoder-rerank world lore, served from cache on hits."""
     norm = _normalize_query(query)
-    keys = {
-        "lore": ("lore", collection_epoch("lore"), norm),
-        "campaign": ("campaign", collection_epoch("campaign"), norm),
-    }
-    lore_docs = campaign_docs = None
-    for store, key in keys.items():
-        if key in _RETRIEVAL_CACHE:
-            _RETRIEVAL_CACHE.move_to_end(key)
-            if store == "lore":
-                lore_docs = _RETRIEVAL_CACHE[key]
-            else:
-                campaign_docs = _RETRIEVAL_CACHE[key]
-    if lore_docs is None or campaign_docs is None:
-        retrieved = await retrieval_step.ainvoke(query)
-        if lore_docs is None:
-            lore_docs = rerank(retrieved["lore_raw"], query)
-            _RETRIEVAL_CACHE[keys["lore"]] = lore_docs
-        if campaign_docs is None:
-            campaign_docs = rerank(retrieved["campaign_raw"], query)
-            _RETRIEVAL_CACHE[keys["campaign"]] = campaign_docs
-        while len(_RETRIEVAL_CACHE) > settings.retrieval_cache_size:
-            _RETRIEVAL_CACHE.popitem(last=False)
-    return lore_docs, campaign_docs
+    key = ("lore", collection_epoch("lore"), norm)
+    if key in _RETRIEVAL_CACHE:
+        _RETRIEVAL_CACHE.move_to_end(key)
+        return _RETRIEVAL_CACHE[key]
+    raw = await get_lore_retriever().ainvoke(query)
+    lore_docs = rerank(raw, query)
+    _RETRIEVAL_CACHE[key] = lore_docs
+    while len(_RETRIEVAL_CACHE) > settings.retrieval_cache_size:
+        _RETRIEVAL_CACHE.popitem(last=False)
+    return lore_docs
 
 
-def _format_all(query: str, lore_docs: list, campaign_docs: list) -> dict:
-    # Short-term memory: verbatim recent turns (recency, not semantic search).
-    recent_turns = get_recent_turns()
-    recent_turn_numbers = {t.get("turn") for t in recent_turns if isinstance(t, dict)}
-    # De-dupe: drop semantically retrieved campaign docs already in the
-    # verbatim recent window so we don't waste tokens repeating them.
-    campaign_docs = [
-        d for d in campaign_docs
-        if d.metadata.get("turn") not in recent_turn_numbers
-    ]
+def _summary_and_recent(game_id: str) -> tuple[dict | None, list]:
+    summary = game_store.latest_summary(game_id)
+    recent = game_store.get_recent_turns(game_id, settings.short_term_turns)
+    return summary, recent
+
+
+def _context_docs(summary: dict | None, recent: list) -> list:
+    docs = []
+    if summary and summary.get("summary_text"):
+        docs.append(Document(
+            page_content=summary["summary_text"],
+            metadata={"source": f"campaign_summary_turn_{summary['up_to_turn']}"},
+        ))
+    for t in recent:
+        docs.append(Document(
+            page_content=t.get("content", ""),
+            metadata={"source": f"turn_{t.get('turn')}"},
+        ))
+    return docs
+
+
+def _format_all(game_id: str, query: str, lore_docs: list) -> dict:
+    summary, recent_turns = _summary_and_recent(game_id)
     return {
         "query": query,
         "lore_docs": lore_docs,
-        "campaign_docs": campaign_docs,
+        "summary": summary,
         "recent_turns": recent_turns,
+        "campaign_docs": _context_docs(summary, recent_turns),
         "lore_context": _format_docs(lore_docs, "World Lore"),
-        "campaign_context": _format_docs(campaign_docs, "Campaign History"),
+        "campaign_context": _format_summary(summary),
         "recent_context": _format_recent_turns(recent_turns),
     }
 
@@ -228,70 +173,108 @@ def cache_stats() -> dict:
         "embeddings": embeddings.cache_info(),
         "retrieval_entries": len(_RETRIEVAL_CACHE),
         "judge_entries": len(_JUDGE_CACHE_STORE),
-        "epochs": {
-            "lore": collection_epoch("lore"),
-            "campaign": collection_epoch("campaign"),
-        },
+        "epochs": {"lore": collection_epoch("lore")},
     }
 
+
 class DMState(TypedDict, total=False):
+    game_id: str
     query: str
+    opening: bool
+    title: str
     messages: Annotated[list[BaseMessage], add_messages]
     lore_docs: list
     campaign_docs: list
     recent_turns: list
+    summary: dict | None
     sources: dict
 
 
 _BOUND_MODELS: dict[str, object] = {}
+_PLAIN_MODELS: dict[str, object] = {}
 _BOUND_MODEL_VERSION = -1
 
 
-def _get_bound_model(model: str):
-    """Return the cached tool-bound chat model for the current connection state."""
+def _clear_model_caches_if_stale() -> None:
     global _BOUND_MODEL_VERSION
     version = connection_version()
     if version != _BOUND_MODEL_VERSION:
         _BOUND_MODELS.clear()
+        _PLAIN_MODELS.clear()
         _BOUND_MODEL_VERSION = version
+
+
+def _get_bound_model(model: str):
+    """Return the cached tool-bound chat model for the current connection state."""
+    _clear_model_caches_if_stale()
     bound = _BOUND_MODELS.get(model)
     if bound is None:
-        bound = get_chat_model(model, streaming=True).bind_tools([roll_dice])
+        bound = get_chat_model(model, streaming=True).bind_tools([roll_dice, end_game])
         _BOUND_MODELS[model] = bound
     return bound
 
 
-def _sources_for(lore_docs: list, campaign_docs: list) -> dict:
+def _get_plain_model(model: str):
+    """Return the cached chat model without tools (used for opening narration)."""
+    _clear_model_caches_if_stale()
+    plain = _PLAIN_MODELS.get(model)
+    if plain is None:
+        plain = get_chat_model(model, streaming=True)
+        _PLAIN_MODELS[model] = plain
+    return plain
+
+
+def _sources_for(lore_docs: list, summary: dict | None, recent_turns: list) -> dict:
     return {
         "lore": [
             {"source": d.metadata.get("source"), "snippet": d.page_content[:200]}
             for d in lore_docs
         ],
-        "campaign": [
-            {"source": d.metadata.get("source"), "snippet": d.page_content[:200]}
-            for d in campaign_docs
+        "summary": (
+            {
+                "up_to_turn": summary.get("up_to_turn"),
+                "snippet": summary.get("summary_text", "")[:400],
+            }
+            if summary
+            else None
+        ),
+        "recent": [
+            {"turn": t.get("turn"), "snippet": t.get("content", "")[:200]}
+            for t in recent_turns
         ],
     }
 
 
 async def _retrieve_node(state: DMState) -> dict:
     query = state["query"]
-    lore_docs, campaign_docs = await _cached_retrieval(query)
-    formatted = _format_all(query, lore_docs, campaign_docs)
-    lore_docs = formatted["lore_docs"]
+    game_id = state["game_id"]
+    lore_docs = await _cached_retrieval(query)
+    formatted = _format_all(game_id, query, lore_docs)
+    summary = formatted["summary"]
+    recent_turns = formatted["recent_turns"]
     campaign_docs = formatted["campaign_docs"]
-    recent_turns = formatted.get("recent_turns", [])
-    sources = _sources_for(lore_docs, campaign_docs)
+    sources = _sources_for(lore_docs, summary, recent_turns)
     writer = get_stream_writer()
     writer({"type": "sources", "sources": sources, "recent_turns": recent_turns})
+    if state.get("opening"):
+        human = OPENING_TEMPLATE.format(
+            lore_context=formatted["lore_context"],
+            campaign_context=formatted["campaign_context"],
+            recent_context=formatted["recent_context"],
+            title=state.get("title") or "New Adventure",
+            opening_instructions=OPENING_INSTRUCTIONS,
+        )
+    else:
+        human = _human_content(formatted)
     return {
         "lore_docs": lore_docs,
         "campaign_docs": campaign_docs,
         "recent_turns": recent_turns,
+        "summary": summary,
         "sources": sources,
         "messages": [
             SystemMessage(content=SYSTEM_PROMPT),
-            HumanMessage(content=_human_content(formatted)),
+            HumanMessage(content=human),
         ],
     }
 
@@ -301,19 +284,34 @@ async def _model_node(state: DMState, config: RunnableConfig) -> dict:
     model_id = configurable.get("model")
     if not model_id:
         raise InvalidModelError("No model selected.")
-    response = await _get_bound_model(model_id).ainvoke(state["messages"])
+    model_obj = _get_plain_model(model_id) if state.get("opening") else _get_bound_model(model_id)
+    response = await model_obj.ainvoke(state["messages"])
     return {"messages": [response]}
+
+
+def _route_after_model(state: DMState) -> str:
+    last = state["messages"][-1]
+    if getattr(last, "tool_calls", None):
+        return "tools"
+    return END
+
+
+def _route_after_tools(state: DMState) -> str:
+    last = state["messages"][-1]
+    if isinstance(last, ToolMessage) and getattr(last, "name", "") == "end_game":
+        return END
+    return "model"
 
 
 def _build_dm_graph():
     builder = StateGraph(DMState)
     builder.add_node("retrieve", _retrieve_node)
     builder.add_node("model", _model_node)
-    builder.add_node("tools", ToolNode([roll_dice]))
+    builder.add_node("tools", ToolNode([roll_dice, end_game]))
     builder.add_edge(START, "retrieve")
     builder.add_edge("retrieve", "model")
-    builder.add_conditional_edges("model", tools_condition, {"tools": "tools", END: END})
-    builder.add_edge("tools", "model")
+    builder.add_conditional_edges("model", _route_after_model, {"tools": "tools", END: END})
+    builder.add_conditional_edges("tools", _route_after_tools, {"model": "model", END: END})
     return builder.compile()
 
 
@@ -350,35 +348,158 @@ def _dice_event(message: ToolMessage) -> dict:
     }
 
 
+def _end_reason(message: ToolMessage) -> str:
+    text = _text_of(getattr(message, "content", ""))
+    if text.startswith(END_GAME_PREFIX):
+        return text[len(END_GAME_PREFIX):].strip()
+    return text.strip() or "The adventure concluded."
+
+
+def _last_ai_text(messages: list) -> str:
+    for message in reversed(messages):
+        if isinstance(message, AIMessage):
+            text = _text_of(getattr(message, "content", ""))
+            if text:
+                return text
+    return ""
+
+
+def _tool_outcomes(messages: list) -> tuple[list[dict], bool, str | None]:
+    dice = []
+    ended = False
+    end_reason = None
+    for message in messages:
+        if not isinstance(message, ToolMessage):
+            continue
+        name = getattr(message, "name", "")
+        if name == "roll_dice":
+            event = _dice_event(message)
+            dice.append({"notation": event["notation"], "result": event["result"]})
+        elif name == "end_game":
+            ended = True
+            end_reason = _end_reason(message)
+    return dice, ended, end_reason
+
+
+async def maybe_summarize(game_id: str, model: str) -> dict | None:
+    """Fold new turns into the rolling campaign summary when the char budget is exceeded."""
+    try:
+        summary = game_store.latest_summary(game_id)
+        after_turn = summary["up_to_turn"] if summary else 0
+        rows = game_store.get_messages_after_turn(game_id, after_turn)
+        if not rows:
+            return None
+        lines = []
+        for row in rows:
+            speaker = "Player" if row["role"] == "player" else "DM"
+            lines.append(f"[Turn {row['turn']}] {speaker}: {row['content']}")
+        transcript = "\n".join(lines)
+        if len(transcript) < settings.summary_trigger_chars:
+            return None
+        previous = summary["summary_text"] if summary else "(none)"
+        prompt = (
+            "Update the rolling campaign summary for this tabletop RPG game. "
+            "Keep established facts, NPCs, decisions, consequences, and open plot threads. "
+            f"Stay under {settings.summary_max_chars} characters. Return only the summary.\n\n"
+            f"Previous summary:\n{previous}\n\n"
+            f"New transcript:\n{transcript}"
+        )
+        response = await get_chat_model(model, temperature=0).ainvoke([
+            SystemMessage(content="You summarize tabletop RPG campaign events concisely."),
+            HumanMessage(content=prompt),
+        ])
+        new_summary = _text_of(getattr(response, "content", "")).strip()
+        if not new_summary:
+            return None
+        new_summary = new_summary[: settings.summary_max_chars]
+        up_to_turn = max(row["turn"] for row in rows)
+        return game_store.save_summary(game_id, up_to_turn, new_summary)
+    except Exception:
+        return None
+
+
+async def open_game(game_id: str, model: str | None = None) -> dict | None:
+    """Generate and persist the opening DM narration for a newly started game."""
+    game = game_store.get_game(game_id)
+    if game is None:
+        return None
+    resolved_model = await resolve_model(model or game.get("model"))
+    title = game.get("title") or "New Adventure"
+    result = await _dm_graph.ainvoke(
+        {
+            "query": f"{title} — setting, locations, characters, and adventure hook",
+            "game_id": game_id,
+            "opening": True,
+            "title": title,
+        },
+        config={"configurable": {"model": resolved_model}},
+    )
+    messages = result.get("messages") or []
+    answer = _last_ai_text(messages)
+    if not answer.strip():
+        return None
+    return game_store.save_dm_message(
+        game_id,
+        answer,
+        0,
+        sources=result.get("sources") or {},
+        dice=[],
+        ended=False,
+    )
+
+
 async def play_turn(
+    game_id: str,
     query: str,
     evaluate: bool = False,
     reference: str | None = None,
     model: str | None = None,
+    player_name: str | None = None,
+    user_id: str | None = None,
 ) -> dict:
     resolved_model = await resolve_model(model)
-    turn_number = _get_turn_count()
+    player_row, turn_number = game_store.add_player_message(
+        game_id, query, player_name=player_name, user_id=user_id
+    )
     ctx: dict = {}
 
     @traceable(name="dm_turn")
     async def _run(query: str, turn_number: int, evaluate: bool, reference: str | None, ctx: dict) -> dict:
         result = await _dm_graph.ainvoke(
-            {"query": query},
+            {"query": query, "game_id": game_id},
             config={"configurable": {"model": resolved_model}},
         )
         messages = result.get("messages") or []
-        answer = _text_of(getattr(messages[-1], "content", "")) if messages else ""
+        dice, ended, end_reason = _tool_outcomes(messages)
+        answer = _last_ai_text(messages)
+        if not answer and ended:
+            answer = end_reason or "The adventure concludes."
         lore_docs = result.get("lore_docs") or []
         campaign_docs = result.get("campaign_docs") or []
         recent_turns = result.get("recent_turns") or []
 
-        _save_turn_to_campaign(query, answer, turn_number)
+        dm_row = game_store.save_dm_message(
+            game_id,
+            answer,
+            turn_number,
+            sources=result.get("sources") or {},
+            dice=dice,
+            ended=ended,
+            end_reason=end_reason,
+        )
+        await maybe_summarize(game_id, resolved_model)
 
         response = {
             "turn": turn_number,
             "answer": answer,
             "recent_turns": [t.get("turn") for t in recent_turns if isinstance(t, dict)],
-            "sources": _sources_for(lore_docs, campaign_docs),
+            "sources": result.get("sources") or _sources_for(lore_docs, None, recent_turns),
+            "dice": dice,
+            "ended": ended,
+            "end_reason": end_reason,
+            "game_status": "ended" if ended else "active",
+            "player_seq": player_row["game_seq"],
+            "dm_seq": dm_row["game_seq"],
         }
 
         if evaluate:
@@ -398,26 +519,38 @@ async def play_turn(
             ctx["run_id"] = run_id
         return response
 
-    response = await _run(query, turn_number, evaluate, reference, ctx)
+    try:
+        response = await _run(query, turn_number, evaluate, reference, ctx)
+    except Exception:
+        game_store.delete_message(game_id, player_row["game_seq"])
+        raise
     if evaluate:
         # Outside the traced span (the run has ended) so feedback has a parent.
         post_feedback_background(ctx.get("run_id"), response.get("evaluation"))
     return response
 
 
-async def stream_turn(query: str, model: str | None = None):
+async def stream_turn(
+    game_id: str,
+    query: str,
+    model: str | None = None,
+    player_name: str | None = None,
+    user_id: str | None = None,
+):
     """Yield SSE dicts: sources, dice?, token*, done|error (with save on done)."""
 
     @traceable(name="dm_turn")
-    async def _stream(query: str):
+    async def _stream(query: str, resolved_model: str, player_row: dict, turn_number: int):
         try:
-            resolved_model = await resolve_model(model)
             sources: dict = {}
             recent_turns: list = []
             answer_parts: list[str] = []
+            dice: list[dict] = []
+            ended = False
+            end_reason: str | None = None
             streamed_ids: set[str] = set()
             async for mode, data in _dm_graph.astream(
-                {"query": query},
+                {"query": query, "game_id": game_id},
                 config={"configurable": {"model": resolved_model}},
                 stream_mode=["custom", "messages"],
             ):
@@ -430,8 +563,15 @@ async def stream_turn(query: str, model: str | None = None):
 
                 message, metadata = data
                 if isinstance(message, ToolMessage):
-                    if getattr(message, "name", "") == "roll_dice":
-                        yield _dice_event(message)
+                    name = getattr(message, "name", "")
+                    if name == "roll_dice":
+                        event = _dice_event(message)
+                        dice.append({"notation": event["notation"], "result": event["result"]})
+                        yield event
+                    elif name == "end_game":
+                        ended = True
+                        end_reason = _end_reason(message)
+                        yield {"type": "ended", "reason": end_reason}
                     continue
                 if (metadata or {}).get("langgraph_node") != "model":
                     continue
@@ -447,14 +587,42 @@ async def stream_turn(query: str, model: str | None = None):
                     yield {"type": "token", "token": text}
 
             answer = "".join(answer_parts)
+            if not answer and ended:
+                answer = end_reason or "The adventure concludes."
             if not answer:
+                game_store.delete_message(game_id, player_row["game_seq"])
                 yield {"type": "error", "message": "The DM received an empty response. Try again."}
                 return
-            turn_number = _get_turn_count()
-            _save_turn_to_campaign(query, answer, turn_number)
-            yield {"type": "done", "turn": turn_number, "answer": answer, "sources": sources, "recent_turns": [t.get("turn") for t in recent_turns if isinstance(t, dict)]}
+            dm_row = game_store.save_dm_message(
+                game_id,
+                answer,
+                turn_number,
+                sources=sources,
+                dice=dice,
+                ended=ended,
+                end_reason=end_reason,
+            )
+            await maybe_summarize(game_id, resolved_model)
+            yield {
+                "type": "done",
+                "turn": turn_number,
+                "answer": answer,
+                "sources": sources,
+                "recent_turns": [t.get("turn") for t in recent_turns if isinstance(t, dict)],
+                "dice": [e for e in dice],
+                "ended": ended,
+                "end_reason": end_reason,
+                "game_status": "ended" if ended else "active",
+                "player_seq": player_row["game_seq"],
+                "dm_seq": dm_row["game_seq"],
+            }
         except Exception as e:
+            game_store.delete_message(game_id, player_row["game_seq"])
             yield {"type": "error", "message": f"The DM is silent ({type(e).__name__}: {str(e)[:200]})"}
 
-    async for event in _stream(query):
+    resolved_model = await resolve_model(model)
+    player_row, turn_number = game_store.add_player_message(
+        game_id, query, player_name=player_name, user_id=user_id
+    )
+    async for event in _stream(query, resolved_model, player_row, turn_number):
         yield event

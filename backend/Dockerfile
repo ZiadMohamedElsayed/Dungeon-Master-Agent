@@ -16,10 +16,12 @@ RUN apt-get update \
 COPY requirements-docker.txt .
 RUN pip install --no-cache-dir --retries 10 --timeout 120 -r requirements-docker.txt
 
-COPY app ./app
+# Bake the local embedding + rerank models into the image so runtime needs no
+# internet. Kept before COPY app so app edits don't invalidate this layer.
+# Model names mirror Settings defaults in app/core/config.py.
+RUN python -c "from langchain_huggingface import HuggingFaceEmbeddings; from sentence_transformers import CrossEncoder; HuggingFaceEmbeddings(model_name='all-MiniLM-L6-v2'); CrossEncoder('cross-encoder/ms-marco-MiniLM-L-6-v2'); print('models cached')"
 
-# Bake embedding + reranker weights into the image so containers boot fast
-RUN python -c "from app.core.vectorstore import embeddings; from app.services.reranker import rerank; print('models cached')"
+COPY app ./app
 
 EXPOSE 8000
 

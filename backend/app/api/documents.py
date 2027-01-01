@@ -1,5 +1,5 @@
 from fastapi import APIRouter, UploadFile, File, HTTPException
-from app.core.vectorstore import chunk_file, lore_vectorstore, campaign_vectorstore, bump_collection_epoch
+from app.core.vectorstore import chunk_file, lore_vectorstore, bump_collection_epoch
 
 router = APIRouter()
 
@@ -73,4 +73,3 @@ def register_document_routes(prefix: str, vectorstore):
 
 
 register_document_routes("lore", lore_vectorstore)
-register_document_routes("campaign", campaign_vectorstore)

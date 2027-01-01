@@ -152,28 +152,16 @@ PROJECT_STATUS.md            # Current state, changelog, and remaining work
 
 ## Environment Variables
 
+`backend/.env` holds **deployment values and secrets only**. App defaults and tunables (model names, chunking, retrieval, short-term/summary memory, cache sizes, LangSmith project/endpoint) are defined once in `backend/app/core/config.py` (`Settings`); they can still be overridden by environment variables if needed.
+
 | Variable | Description |
 |---|---|
-| `GEMINI_API_KEY` | Google Gemini API key (free tier ≈ 20 req/day — swap manually when exhausted) |
-| `LLM_MODEL` | Gemini model name (default `gemini-3.8-flash`) |
-| `EMBED_MODEL` | HuggingFace embedding model name |
-| `RERANK_MODEL` | CrossEncoder model name |
-| `LORE_DB_PERSIST_DIR` | ChromaDB persistence path for lore |
-| `CAMPAIGN_DB_PERSIST_DIR` | ChromaDB persistence path for campaign |
-| `TOP_K_RETRIEVE` | Number of chunks to retrieve per store |
-| `TOP_K_RERANK` | Number of chunks to keep after reranking |
-| `SHORT_TERM_TURNS` | Number of recent turns injected verbatim (default `5`) |
-| `SHORT_TERM_MAX_CHARS` | Per-turn char cap in short-term memory (default `1500`) |
-| `EMBED_CACHE_QUERY_SIZE` | LRU entries for query embeddings (default `512`) |
-| `EMBED_CACHE_DOCS_SIZE` | LRU entries for document embeddings (default `4096`) |
-| `EVAL_CACHE_SIZE` | LRU entries for judge scores (default `128`) |
-| `RETRIEVAL_CACHE_SIZE` | LRU entries for reranked retrieval per store (default `100`) |
+| `DATABASE_URL` | Postgres connection URL (e.g. `postgresql://dm:dm@localhost:5433/dm`) |
+| `LORE_DB_PERSIST_DIR` | Optional ChromaDB lore persistence path override |
+| `CONNECTIONS_KEY` | Optional Fernet key for `connections.json`; otherwise a local `.connections.key` is generated |
+| `GEMINI_API_KEY` | Optional env fallback for Google Gemini (providers can also be connected in-app) |
 | `LANGSMITH_TRACING` | Set `true` to trace every turn in LangSmith (default `false`) |
 | `LANGSMITH_API_KEY` | LangSmith API key (required when tracing is on) |
-| `LANGSMITH_PROJECT` | Project name traces are grouped under (default `dungeon-master-agent`) |
-| `LANGSMITH_ENDPOINT` | LangSmith API endpoint (default `https://api.smith.langchain.com`) |
-| `CHUNK_SIZE` | Document chunk size (characters) |
-| `CHUNK_OVERLAP` | Chunk overlap (characters) |
 
 ---
 
